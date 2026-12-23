@@ -1,0 +1,65 @@
+name: Build Azahar IR Bridge (Windows MXE)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "azahar-ir-bridge.patch"
+      - ".github/workflows/build-windows-ir-bridge.yml"
+
+jobs:
+  windows-mxe:
+    runs-on: ubuntu-latest
+    container:
+      image: opensauce04/azahar-build-environment:latest
+      options: -u 1001
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      OS: windows
+      TARGET: mxe
+      AZAHAR_COMMIT: 47578f8e8a46557774abd4d3b50d8b60d27ba694
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v6
+
+      - name: Clone Azahar at pinned commit
+        run: |
+          git clone https://github.com/azahar-emu/azahar.git azahar
+          cd azahar
+          git checkout "$AZAHAR_COMMIT"
+          git submodule update --init --recursive
+
+      - name: Apply IR bridge patch
+        run: |
+          cd azahar
+          git apply --check ../azahar-ir-bridge.patch
+          git apply ../azahar-ir-bridge.patch
+          git status --short
+
+      - name: Set up cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-mxe-ir-bridge-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-mxe-ir-bridge-
+
+      - name: Build (MXE, official script)
+        working-directory: azahar
+        run: ./.ci/win-mxe.sh
+
+      - name: Pack (official script)
+        working-directory: azahar
+        run: ./.ci/pack.sh
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v7
+        with:
+          name: azahar-windows-mxe-ir-bridge
+          path: azahar/artifacts/
+          if-no-files-found: error
