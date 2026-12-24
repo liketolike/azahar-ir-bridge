@@ -582,10 +582,10 @@ index 0000000..0674dea
 +} // namespace Service::IR
 diff --git a/src/core/hle/service/ir/ir_bridge_protocol.h b/src/core/hle/service/ir/ir_bridge_protocol.h
 new file mode 100644
-index 0000000..5e71adc
+index 0000000..c4dae4d
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge_protocol.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,190 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -691,7 +691,6 @@ index 0000000..5e71adc
 +    bool error = false;
 +};
 +
-+} // namespace IrBridgeProtocol
 +
 +// IRNOP packet payload length is 14-bit encoded (see 3dbrew
 +// IRUSER_Shared_Memory packet structure), so one packet carries at most
@@ -775,6 +774,8 @@ index 0000000..5e71adc
 +    std::size_t dropped_packets = 0;
 +    std::size_t dropped_bytes = 0;
 +};
++
++} // namespace IrBridgeProtocol
 diff --git a/src/core/hle/service/ir/ir_u.cpp b/src/core/hle/service/ir/ir_u.cpp
 index ff71f86..1d0beb2 100644
 --- a/src/core/hle/service/ir/ir_u.cpp
