@@ -38,10 +38,10 @@ index 1992720..930d183 100644
      ir_user->InstallAsService(service_manager);
 diff --git a/src/core/hle/service/ir/ir_bridge.cpp b/src/core/hle/service/ir/ir_bridge.cpp
 new file mode 100644
-index 0000000..00e6672
+index 0000000..6bde9ce
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge.cpp
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,454 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -92,7 +92,13 @@ index 0000000..00e6672
 +    FrameParser parser;
 +    std::array<u8, 16384> read_buffer{};
 +    std::deque<std::vector<u8>> write_queue;
++    std::size_t write_queue_bytes = 0;
 +    bool writing = false;
++    // Role actually in effect; may flip from the configured one when both
++    // instances were started with the same AZAHAR_IR_BRIDGE value (see
++    // StartAccept/StartConnect fallback). Read from emulator threads.
++    std::atomic<Role> effective_role{Role::Disabled};
++    int connect_failures = 0;
 +
 +    std::atomic<bool> link_up{false};
 +
@@ -111,6 +117,7 @@ index 0000000..00e6672
 +                        "IR bridge: AZAHAR_IR_BRIDGE='{}' is not host/client, bridge disabled",
 +                        mode);
 +        }
++        effective_role = role;
 +        const std::string env_addr = GetEnv("AZAHAR_IR_BRIDGE_ADDR");
 +        if (!env_addr.empty()) {
 +            addr = env_addr;
@@ -170,10 +177,17 @@ index 0000000..00e6672
 +                acceptor->listen(1, ec);
 +            }
 +            if (ec) {
-+                LOG_ERROR(Service_IR, "IR bridge: host listen on port {} failed: {}", port,
-+                          ec.message());
++                // Most likely both instances were started as host and the
++                // peer already owns the port. Fall back to client so the
++                // pair still connects instead of both listening forever.
++                LOG_WARNING(Service_IR,
++                            "IR bridge: host listen on port {} failed ({}); "
++                            "falling back to client (both instances set to host?)",
++                            port, ec.message());
 +                acceptor.reset();
-+                ScheduleRetry([this] { StartAccept(); });
++                role = Role::Client;
++                effective_role = role;
++                ScheduleRetry([this] { StartConnect(); });
 +                return;
 +            }
 +            LOG_INFO(Service_IR, "IR bridge: host listening on port {}, waiting for client", port);
@@ -204,10 +218,30 @@ index 0000000..00e6672
 +        new_socket->async_connect(tcp::endpoint(address, port),
 +                                  [this, new_socket](const boost::system::error_code& ec) {
 +                                      if (ec) {
++                                          ++connect_failures;
 +                                          LOG_DEBUG(Service_IR,
 +                                                    "IR bridge: connect to {}:{} failed ({}), "
 +                                                    "retrying",
 +                                                    addr, port, ec.message());
++                                          if (connect_failures >= 5) {
++                                              // Nobody is listening: both
++                                              // instances may be clients.
++                                              // Try taking the host role; if
++                                              // the peer did the same, the
++                                              // bind fails and we fall back
++                                              // to client again.
++                                              LOG_WARNING(
++                                                  Service_IR,
++                                                  "IR bridge: no host after {} tries; "
++                                                  "trying host role (both instances set "
++                                                  "to client?)",
++                                                  connect_failures);
++                                              connect_failures = 0;
++                                              role = Role::Host;
++                                              effective_role = role;
++                                              ScheduleRetry([this] { StartAccept(); });
++                                              return;
++                                          }
 +                                          ScheduleRetry([this] { StartConnect(); });
 +                                          return;
 +                                      }
@@ -232,7 +266,9 @@ index 0000000..00e6672
 +        socket->set_option(tcp::no_delay(true), ec);
 +        parser.Reset();
 +        write_queue.clear();
++        write_queue_bytes = 0;
 +        writing = false;
++        connect_failures = 0;
 +        link_up = true;
 +        LOG_INFO(Service_IR, "IR bridge: link up ({}), peer connected",
 +                 role == Role::Host ? "host" : "client");
@@ -252,6 +288,7 @@ index 0000000..00e6672
 +        socket->close(ec);
 +        socket.reset();
 +        write_queue.clear();
++        write_queue_bytes = 0;
 +        writing = false;
 +        if (link_up.exchange(false)) {
 +            LOG_INFO(Service_IR, "IR bridge: link down ({})", reason);
@@ -356,6 +393,17 @@ index 0000000..00e6672
 +        if (!socket) {
 +            return;
 +        }
++        // Bound queued output: a distributor blasting Wonder Card data at a
++        // stalled peer must not grow memory without limit. Dropped frames
++        // are logged so acceptance failures are diagnosable.
++        constexpr std::size_t kMaxWriteQueueBytes = 4 * 1024 * 1024;
++        if (write_queue_bytes + frame.size() > kMaxWriteQueueBytes) {
++            LOG_WARNING(Service_IR,
++                        "IR bridge: write queue full ({} bytes), dropping {} byte frame",
++                        write_queue_bytes, frame.size());
++            return;
++        }
++        write_queue_bytes += frame.size();
 +        write_queue.push_back(std::move(frame));
 +        if (!writing) {
 +            StartWrite();
@@ -374,6 +422,7 @@ index 0000000..00e6672
 +                                         OnDisconnected(ec.message());
 +                                         return;
 +                                     }
++                                     write_queue_bytes -= write_queue.front().size();
 +                                     write_queue.pop_front();
 +                                     StartWrite();
 +                                 });
@@ -410,7 +459,7 @@ index 0000000..00e6672
 +}
 +
 +bool IRBridge::IsHost() const {
-+    return impl->role == Impl::Role::Host;
++    return impl->effective_role == Impl::Role::Host;
 +}
 +
 +bool IRBridge::LinkUp() const {
@@ -533,10 +582,10 @@ index 0000000..0674dea
 +} // namespace Service::IR
 diff --git a/src/core/hle/service/ir/ir_bridge_protocol.h b/src/core/hle/service/ir/ir_bridge_protocol.h
 new file mode 100644
-index 0000000..12c1fd3
+index 0000000..5e71adc
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge_protocol.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,189 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -554,7 +603,9 @@ index 0000000..12c1fd3
 +//   u8  channel
 +//   u8  payload[total_length - 1]
 +
++#include <algorithm>
 +#include <cstddef>
++#include <deque>
 +#include <cstdint>
 +#include <span>
 +#include <vector>
@@ -572,6 +623,7 @@ index 0000000..12c1fd3
 +    IrUserRequire = 2,    // payload[1]: device_id, payload[2]: machine_id
 +    IrUserDisconnect = 3, // peer called Disconnect
 +    IrUserFinalize = 4,   // peer called FinalizeIrNop
++    IrULedState = 5,      // payload[1..4]: ir:u SetIRLEDState value, little-endian
 +};
 +
 +inline constexpr std::size_t MaxFrameLength = 1024 * 1024;
@@ -640,11 +692,94 @@ index 0000000..12c1fd3
 +};
 +
 +} // namespace IrBridgeProtocol
++
++// IRNOP packet payload length is 14-bit encoded (see 3dbrew
++// IRUSER_Shared_Memory packet structure), so one packet carries at most
++// 0x3FFF payload bytes. A SendIrNopLarge payload above that must be split
++// into several packets on the receiving side instead of dropped.
++inline constexpr std::size_t IrNopMaxPayload = 0x3FFF;
++
++/// Splits a payload into IRNOP-sized chunks (views into the original span).
++inline std::vector<std::span<const std::uint8_t>> SplitIrNopPayload(
++    std::span<const std::uint8_t> payload) {
++    std::vector<std::span<const std::uint8_t>> chunks;
++    if (payload.empty()) {
++        chunks.push_back(payload);
++        return chunks;
++    }
++    for (std::size_t offset = 0; offset < payload.size(); offset += IrNopMaxPayload) {
++        const std::size_t count = std::min(IrNopMaxPayload, payload.size() - offset);
++        chunks.push_back(payload.subspan(offset, count));
++    }
++    return chunks;
++}
++
++/// Bounded FIFO of byte packets. Used to hold received IRNOP packets that
++/// do not yet fit in the guest receive buffer (the peer can blast a whole
++/// Wonder Card faster than the game releases packets) and to cap bridge
++/// write queues. Push returns false (packet dropped) when over capacity;
++/// callers log the drop. Not thread-safe; callers hold their own lock.
++class BoundedPacketQueue {
++public:
++    explicit BoundedPacketQueue(std::size_t capacity_bytes) : capacity(capacity_bytes) {}
++
++    bool Push(std::span<const std::uint8_t> packet) {
++        if (bytes + packet.size() > capacity) {
++            ++dropped_packets;
++            dropped_bytes += packet.size();
++            return false;
++        }
++        queue.emplace_back(packet.begin(), packet.end());
++        bytes += packet.size();
++        return true;
++    }
++
++    bool Empty() const {
++        return queue.empty();
++    }
++
++    const std::vector<std::uint8_t>& Front() const {
++        return queue.front();
++    }
++
++    void PopFront() {
++        bytes -= queue.front().size();
++        queue.pop_front();
++    }
++
++    void Clear() {
++        queue.clear();
++        bytes = 0;
++    }
++
++    std::size_t Bytes() const {
++        return bytes;
++    }
++
++    std::size_t PacketCount() const {
++        return queue.size();
++    }
++
++    std::size_t DroppedPackets() const {
++        return dropped_packets;
++    }
++
++    std::size_t DroppedBytes() const {
++        return dropped_bytes;
++    }
++
++private:
++    std::size_t capacity;
++    std::deque<std::vector<std::uint8_t>> queue;
++    std::size_t bytes = 0;
++    std::size_t dropped_packets = 0;
++    std::size_t dropped_bytes = 0;
++};
 diff --git a/src/core/hle/service/ir/ir_u.cpp b/src/core/hle/service/ir/ir_u.cpp
-index ff71f86..02fe299 100644
+index ff71f86..1d0beb2 100644
 --- a/src/core/hle/service/ir/ir_u.cpp
 +++ b/src/core/hle/service/ir/ir_u.cpp
-@@ -1,38 +1,455 @@
+@@ -1,38 +1,504 @@
 -// Copyright 2014 Citra Emulator Project
 +// Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
  // Licensed under GPLv2 or any later version
@@ -691,8 +826,11 @@ index ff71f86..02fe299 100644
 +    std::shared_ptr<Kernel::Event> recv_finished_event;
 +
 +    u8 transfer_state = TransferReady;
++    bool recv_active = false; // separate from transfer_state: a send must
++                              // not cancel an in-progress receive
 +    u8 bit_rate = 0;
 +    u32 led_state = 0;
++    u32 peer_led_state = 0; // last LED state received from the peer
 +    u8 error_status = 0;
 +    u32 sleep_mode_active = 0;
 +    u32 sleep_mode_state = 0;
@@ -714,7 +852,7 @@ index ff71f86..02fe299 100644
 +    // (approximating the hardware timeout signal, see 3dbrew
 +    // IRU:StartRecvTransfer).
 +    void DrainRxQueueLocked() {
-+        if (transfer_state != TransferReceiving || !recv_memory) {
++        if (!recv_active || !recv_memory) {
 +            return;
 +        }
 +        bool wrote_any = false;
@@ -744,6 +882,7 @@ index ff71f86..02fe299 100644
 +            }
 +        }
 +        if (!recv_variable_length && recv_count >= recv_size) {
++            recv_active = false;
 +            transfer_state = TransferReady;
 +            LOG_INFO(Service_IR, "ir:u receive complete, {} bytes", recv_count);
 +            if (recv_finished_event) {
@@ -783,6 +922,8 @@ index ff71f86..02fe299 100644
 +    if (Archive::is_loading::value) {
 +        std::lock_guard lock(state->mutex);
 +        state->transfer_state = TransferReady;
++        state->recv_active = false;
++        state->peer_led_state = 0;
 +        state->recv_memory.reset();
 +        state->recv_count = 0;
 +        state->rx_queue.clear();
@@ -808,6 +949,8 @@ index ff71f86..02fe299 100644
 +        std::lock_guard lock(state->mutex);
 +        state->initialized = false;
 +        state->transfer_state = TransferReady;
++        state->recv_active = false;
++        state->peer_led_state = 0;
 +        state->recv_memory.reset();
 +        state->rx_queue.clear();
 +        state->rx_queue_bytes = 0;
@@ -835,8 +978,10 @@ index ff71f86..02fe299 100644
 +        // The transfer completes immediately from the guest's point of view:
 +        // bytes are either queued to the peer over TCP or dropped (bridge
 +        // disabled / link down), like IR emitted with nobody in range.
-+        // Baud-rate timing is not simulated.
-+        state->transfer_state = TransferReady;
++        // Baud-rate timing is not simulated. An active receive transfer
++        // is left running: distributor/XY protocols interleave send and
++        // receive, and cancelling the receive here would lose the reply.
++        state->transfer_state = state->recv_active ? TransferReceiving : TransferReady;
 +        if (state->send_finished_event) {
 +            state->send_finished_event->Signal();
 +        }
@@ -880,15 +1025,16 @@ index ff71f86..02fe299 100644
 +    }
 +    {
 +        std::lock_guard lock(state->mutex);
-+        if (state->transfer_state == TransferReceiving) {
++        if (state->recv_active) {
 +            LOG_WARNING(Service_IR,
 +                        "ir:u StartRecvTransfer while previous receive still active; "
-+                        "replacing it (hardware would return an error)");
++                        "replacing it (hardware would return error 0xE0210CCA)");
 +        }
 +        state->recv_memory = shared_memory;
 +        state->recv_size = size;
 +        state->recv_variable_length = flag != 0;
 +        state->recv_count = 0;
++        state->recv_active = true;
 +        state->transfer_state = TransferReceiving;
 +        state->DrainRxQueueLocked();
 +    }
@@ -905,6 +1051,7 @@ index ff71f86..02fe299 100644
 +    {
 +        std::lock_guard lock(state->mutex);
 +        count = state->recv_count;
++        state->recv_active = false;
 +        if (state->transfer_state == TransferReceiving) {
 +            state->transfer_state = TransferReady;
 +        }
@@ -972,6 +1119,11 @@ index ff71f86..02fe299 100644
 +        std::lock_guard lock(state->mutex);
 +        state->led_state = value;
 +    }
++    // Forward to the peer: its GetIRLEDRecvState reads the LED bit received
++    // over IR, which presence-detection handshakes may poll.
++    const u8 payload[] = {static_cast<u8>(value), static_cast<u8>(value >> 8),
++                          static_cast<u8>(value >> 16), static_cast<u8>(value >> 24)};
++    IRBridge::Instance().SendControl(IrBridgeProtocol::ControlMessage::IrULedState, payload);
 +    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
 +    rb.Push(ResultSuccess);
 +    LOG_INFO(Service_IR, "ir:u SetIRLEDState value={}", value);
@@ -981,7 +1133,11 @@ index ff71f86..02fe299 100644
 +    u32 value;
 +    {
 +        std::lock_guard lock(state->mutex);
-+        value = state->led_state;
++        value = state->peer_led_state;
++        // Per 3dbrew, the GPIO value resets to zero when 1 is returned.
++        if (value == 1) {
++            state->peer_led_state = 0;
++        }
 +    }
 +    IPC::RequestBuilder rb(ctx, 0x0C, 2, 0);
 +    rb.Push(ResultSuccess);
@@ -1107,6 +1263,34 @@ index ff71f86..02fe299 100644
 +                locked->OnPeerData(data);
 +            }
 +        };
++        callbacks.on_control = [weak_state](IrBridgeProtocol::ControlMessage message,
++                                            std::span<const u8> payload) {
++            if (message != IrBridgeProtocol::ControlMessage::IrULedState || payload.size() < 4) {
++                return;
++            }
++            if (auto locked = weak_state.lock()) {
++                std::lock_guard lock(locked->mutex);
++                locked->peer_led_state = static_cast<u32>(payload[0]) |
++                                         (static_cast<u32>(payload[1]) << 8) |
++                                         (static_cast<u32>(payload[2]) << 16) |
++                                         (static_cast<u32>(payload[3]) << 24);
++                LOG_INFO(Service_IR, "ir:u peer LED state={}", locked->peer_led_state);
++            }
++        };
++        callbacks.on_link = [weak_state](bool link_up) {
++            if (link_up) {
++                return;
++            }
++            if (auto locked = weak_state.lock()) {
++                std::lock_guard lock(locked->mutex);
++                // Drop stale buffered bytes so they cannot leak into the
++                // next session/gift after reconnect.
++                locked->rx_queue.clear();
++                locked->rx_queue_bytes = 0;
++                locked->peer_led_state = 0;
++                LOG_INFO(Service_IR, "ir:u bridge link down, cleared buffered rx data");
++            }
++        };
 +        bridge_token = IRBridge::Instance().Register(std::move(callbacks));
 +    }
 +}
@@ -1187,7 +1371,7 @@ index dd0b03e..b6517a6 100644
  BOOST_CLASS_EXPORT_KEY(Service::IR::IR_U)
 +SERVICE_CONSTRUCT(Service::IR::IR_U)
 diff --git a/src/core/hle/service/ir/ir_user.cpp b/src/core/hle/service/ir/ir_user.cpp
-index b8b76fc..1dbbe31 100644
+index b8b76fc..f66ecd9 100644
 --- a/src/core/hle/service/ir/ir_user.cpp
 +++ b/src/core/hle/service/ir/ir_user.cpp
 @@ -2,7 +2,11 @@
@@ -1220,12 +1404,25 @@ index b8b76fc..1dbbe31 100644
  }
  
  // This is a header that will present in the ir:USER shared memory if it is initialized with
-@@ -139,6 +147,34 @@ public:
+@@ -139,6 +147,47 @@ public:
          return true;
      }
  
 +    u32 PacketCount() const {
 +        return info.packet_count;
++    }
++
++    u32 DataCapacity() const {
++        return max_data_size;
++    }
++
++    /// Bytes of packet data currently held (sum of packet sizes).
++    u32 UsedDataBytes() {
++        u32 used = 0;
++        for (u32 i = 0; i < info.packet_count; ++i) {
++            used += GetPacketInfo((info.begin_index + i) % max_packet_count).size;
++        }
++        return used;
 +    }
 +
 +    u32 MaxPacketCount() const {
@@ -1255,7 +1452,7 @@ index b8b76fc..1dbbe31 100644
      /**
       * Release packets from the tail of the buffer
       * @params count Numbers of packets to release.
-@@ -227,54 +263,166 @@ private:
+@@ -227,54 +276,237 @@ private:
      friend class boost::serialization::access;
  };
  
@@ -1263,6 +1460,34 @@ index b8b76fc..1dbbe31 100644
 -void IR_USER::PutToReceive(std::span<const u8> payload) {
 -    LOG_TRACE(Service_IR, "called, data={}", fmt::format("{:02x}", fmt::join(payload, " ")));
 -    std::size_t size = payload.size();
+-
+-    std::vector<u8> packet;
+-
+-    // Builds packet header. For the format info:
+-    // https://www.3dbrew.org/wiki/IRUSER_Shared_Memory#Packet_structure
+-
+-    // fixed value
+-    packet.push_back(0xA5);
+-    // destination network ID
+-    u8 network_id = *(shared_memory->GetPointer(offsetof(SharedMemoryHeader, network_id)));
+-    packet.push_back(network_id);
+-
+-    // puts the size info.
+-    // The highest bit of the first byte is unknown, which is set to zero here. The second highest
+-    // bit is a flag that determines whether the size info is in extended form. If the packet size
+-    // can be represent within 6 bits, the short form (1 byte) of size info is chosen, the size is
+-    // put to the lower bits of this byte, and the flag is clear. If the packet size cannot be
+-    // represent within 6 bits, the extended form (2 bytes) is chosen, the lower 8 bits of the size
+-    // is put to the second byte, the higher bits of the size is put to the lower bits of the first
+-    // byte, and the flag is set. Note that the packet size must be within 14 bits due to this
+-    // format restriction, or it will overlap with the flag bit.
+-    if (size < 0x40) {
+-        packet.push_back(static_cast<u8>(size));
+-    } else if (size < 0x4000) {
+-        packet.push_back(static_cast<u8>(size >> 8) | 0x40);
+-        packet.push_back(static_cast<u8>(size));
+-    } else {
+-        ASSERT(false);
 +/// State shared between the emulator thread (IPC handlers) and the IR bridge
 +/// network thread (peer callbacks). Everything the network thread may touch
 +/// lives here behind a mutex, and callbacks capture a weak_ptr to it, so
@@ -1270,8 +1495,7 @@ index b8b76fc..1dbbe31 100644
 +struct IR_USER::BridgeState {
 +    std::mutex mutex;
 +    bool alive = true;
- 
--    std::vector<u8> packet;
++
 +    // Mirrors of IR_USER members, kept in sync by the IPC handlers.
 +    std::shared_ptr<Kernel::SharedMemory> shared_memory;
 +    std::shared_ptr<BufferManager> receive_buffer;
@@ -1299,6 +1523,15 @@ index b8b76fc..1dbbe31 100644
 +    std::deque<std::vector<u8>> rx_queue;
 +    std::size_t rx_queue_bytes = 0;
 +
++    // Framed IRNOP packets that did not fit in the guest receive buffer
++    // yet. The distributor can send a whole Wonder Card faster than the
++    // game releases packets; without this queue those packets were dropped
++    // and the transfer corrupted. Drained on ReleaseReceivedData.
++    IrBridgeProtocol::BoundedPacketQueue pending_packets{1024 * 1024};
++
++    u32 latest_receive_error = 0;
++    u32 latest_send_error = 0;
++
 +    // Requires mutex held. Writes the status fields into the shared memory
 +    // header (shared mode only; in non-shared mode there is no header).
 +    void WriteHeaderLocked() {
@@ -1306,16 +1539,22 @@ index b8b76fc..1dbbe31 100644
 +            return;
 +        }
 +        u8* ptr = shared_memory->GetPointer();
++        const u32_le recv_err = latest_receive_error;
++        const u32_le send_err = latest_send_error;
++        std::memcpy(ptr + offsetof(SharedMemoryHeader, latest_receive_error_result), &recv_err,
++                    sizeof(recv_err));
++        std::memcpy(ptr + offsetof(SharedMemoryHeader, latest_send_error_result), &send_err,
++                    sizeof(send_err));
 +        ptr[offsetof(SharedMemoryHeader, connection_status)] = connection_status;
 +        ptr[offsetof(SharedMemoryHeader, trying_to_connect_status)] = trying_status;
 +        ptr[offsetof(SharedMemoryHeader, connection_role)] = connection_role;
 +        ptr[offsetof(SharedMemoryHeader, machine_id)] = machine_id;
 +        ptr[offsetof(SharedMemoryHeader, connected)] = bridge_connected ? 1 : 0;
 +        ptr[offsetof(SharedMemoryHeader, network_id)] = network_id;
-+    }
+     }
  
--    // Builds packet header. For the format info:
--    // https://www.3dbrew.org/wiki/IRUSER_Shared_Memory#Packet_structure
+-    // puts the payload
+-    packet.insert(packet.end(), payload.begin(), payload.end());
 +    // Requires mutex held.
 +    void SetBridgeConnectedLocked(bool connected) {
 +        const bool changed = bridge_connected != connected;
@@ -1336,11 +1575,14 @@ index b8b76fc..1dbbe31 100644
 +        if (changed && conn_status_event) {
 +            conn_status_event->Signal();
 +        }
-+        LOG_INFO(Service_IR, "ir:USER bridge connection {}", connected ? "up" : "down");
++        LOG_INFO(Service_IR,
++                 "ir:USER bridge connection {} (status={} trying={} role={} machine_id={} "
++                 "network_id={} local_required={} peer_required={})",
++                 connected ? "up" : "down", connection_status, trying_status, connection_role,
++                 machine_id, network_id, local_required, peer_required);
 +    }
 +};
- 
--    // fixed value
++
 +void IR_USER::SyncBridgeStateAfterSerialize(bool loading) {
 +    // Keep BridgeState mirrors in sync with the (de)serialized members; on
 +    // load the peer connection is considered dropped (the game must
@@ -1358,13 +1600,28 @@ index b8b76fc..1dbbe31 100644
 +        bridge_state->bridge_connected = false;
 +        bridge_state->local_required = false;
 +        bridge_state->peer_required = false;
++        bridge_state->connection_status = 0;
++        bridge_state->trying_status = 0;
 +        bridge_state->rx_queue.clear();
 +        bridge_state->rx_queue_bytes = 0;
++        bridge_state->pending_packets.Clear();
++        // Shared memory header still shows the pre-save connection state;
++        // rewrite it so the game does not think it is still connected.
++        bridge_state->WriteHeaderLocked();
++        if (bridge_state->conn_status_event) {
++            bridge_state->conn_status_event->Signal();
++        }
 +    }
 +}
-+
+ 
+-    // calculates CRC and puts to the end
+-    packet.push_back(boost::crc<8, 0x07, 0, 0, false, false>(packet.data(), packet.size()));
 +namespace {
-+
+ 
+-    if (receive_buffer->Put(packet)) {
+-        receive_event->Signal();
+-    } else {
+-        LOG_ERROR(Service_IR, "receive buffer is full!");
 +/// Wraps payload into an IRNOP packet and puts it into the receive buffer.
 +/// Requires state->mutex held.
 +void PutToReceiveLocked(IR_USER::BridgeState& state, std::span<const u8> payload) {
@@ -1373,57 +1630,77 @@ index b8b76fc..1dbbe31 100644
 +                    "ir:USER PutToReceive before Initialize, dropping {} bytes", payload.size());
 +        return;
 +    }
-+    const std::size_t size = payload.size();
-+    if (size >= 0x4000) {
-+        LOG_ERROR(Service_IR, "ir:USER payload too large for IRNOP packet: {} bytes", size);
-+        return;
-+    }
-+    std::vector<u8> packet;
-+    // Packet format: https://www.3dbrew.org/wiki/IRUSER_Shared_Memory#Packet_structure
-     packet.push_back(0xA5);
--    // destination network ID
--    u8 network_id = *(shared_memory->GetPointer(offsetof(SharedMemoryHeader, network_id)));
--    packet.push_back(network_id);
--
--    // puts the size info.
--    // The highest bit of the first byte is unknown, which is set to zero here. The second highest
--    // bit is a flag that determines whether the size info is in extended form. If the packet size
--    // can be represent within 6 bits, the short form (1 byte) of size info is chosen, the size is
--    // put to the lower bits of this byte, and the flag is clear. If the packet size cannot be
--    // represent within 6 bits, the extended form (2 bytes) is chosen, the lower 8 bits of the size
--    // is put to the second byte, the higher bits of the size is put to the lower bits of the first
--    // byte, and the flag is set. Note that the packet size must be within 14 bits due to this
--    // format restriction, or it will overlap with the flag bit.
-+    packet.push_back(state.network_id);
-     if (size < 0x40) {
-         packet.push_back(static_cast<u8>(size));
--    } else if (size < 0x4000) {
-+    } else {
-         packet.push_back(static_cast<u8>(size >> 8) | 0x40);
-         packet.push_back(static_cast<u8>(size));
--    } else {
--        ASSERT(false);
-     }
--
--    // puts the payload
-     packet.insert(packet.end(), payload.begin(), payload.end());
--
--    // calculates CRC and puts to the end
-     packet.push_back(boost::crc<8, 0x07, 0, 0, false, false>(packet.data(), packet.size()));
- 
--    if (receive_buffer->Put(packet)) {
--        receive_event->Signal();
-+    if (state.receive_buffer->Put(packet)) {
++    // Try to flush older pending packets first to preserve order.
++    while (!state.pending_packets.Empty() &&
++           state.receive_buffer->Put(state.pending_packets.Front())) {
++        state.pending_packets.PopFront();
 +        if (state.receive_event) {
 +            state.receive_event->Signal();
 +        }
-     } else {
--        LOG_ERROR(Service_IR, "receive buffer is full!");
-+        LOG_ERROR(Service_IR, "ir:USER receive buffer is full!");
++    }
++    // IRNOP payload length is 14-bit; split larger sends (e.g. a whole
++    // Wonder Card in one SendIrNopLarge) instead of dropping them.
++    const auto chunks = IrBridgeProtocol::SplitIrNopPayload(payload);
++    if (chunks.size() > 1) {
++        LOG_INFO(Service_IR, "ir:USER splitting {} byte payload into {} IRNOP packets",
++                 payload.size(), chunks.size());
++    }
++    for (const auto chunk : chunks) {
++        const std::size_t size = chunk.size();
++        std::vector<u8> packet;
++        // Packet format: https://www.3dbrew.org/wiki/IRUSER_Shared_Memory#Packet_structure
++        // Byte 1 is the destination network ID, i.e. ours.
++        packet.push_back(0xA5);
++        packet.push_back(state.network_id);
++        if (size < 0x40) {
++            packet.push_back(static_cast<u8>(size));
++        } else {
++            packet.push_back(static_cast<u8>(size >> 8) | 0x40);
++            packet.push_back(static_cast<u8>(size));
++        }
++        packet.insert(packet.end(), chunk.begin(), chunk.end());
++        packet.push_back(boost::crc<8, 0x07, 0, 0, false, false>(packet.data(), packet.size()));
++
++        if (state.pending_packets.Empty() && state.receive_buffer->Put(packet)) {
++            if (state.receive_event) {
++                state.receive_event->Signal();
++            }
++        } else if (!state.pending_packets.Push(packet)) {
++            state.latest_receive_error = 1;
++            state.WriteHeaderLocked();
++            LOG_ERROR(Service_IR,
++                      "ir:USER receive overflow: guest buffer and pending queue full, "
++                      "dropping {} byte packet (total dropped {} packets / {} bytes)",
++                      packet.size(), state.pending_packets.DroppedPackets(),
++                      state.pending_packets.DroppedBytes());
++        } else {
++            LOG_INFO(Service_IR,
++                     "ir:USER receive buffer full, {} byte packet queued "
++                     "(pending {} packets / {} bytes)",
++                     packet.size(), state.pending_packets.PacketCount(),
++                     state.pending_packets.Bytes());
++        }
      }
  }
  
 -void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
++/// Moves pending packets into the guest receive buffer as space frees up.
++/// Requires state->mutex held.
++void DrainPendingLocked(IR_USER::BridgeState& state) {
++    if (!state.receive_buffer) {
++        return;
++    }
++    bool moved = false;
++    while (!state.pending_packets.Empty() &&
++           state.receive_buffer->Put(state.pending_packets.Front())) {
++        state.pending_packets.PopFront();
++        moved = true;
++    }
++    if (moved && state.receive_event) {
++        state.receive_event->Signal();
++    }
++}
++
 +} // namespace
 +
 +/// Wraps the payload into packet and puts it to the receive buffer
@@ -1454,7 +1731,7 @@ index b8b76fc..1dbbe31 100644
      IPC::RequestParser rp(ctx);
      const u32 shared_buff_size = rp.Pop<u32>();
      const u32 recv_buff_size = rp.Pop<u32>();
-@@ -282,32 +430,107 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
+@@ -282,32 +514,126 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
      const u32 send_buff_size = rp.Pop<u32>();
      const u32 send_buff_packet_count = rp.Pop<u32>();
      const u8 baud_rate = rp.Pop<u8>();
@@ -1470,6 +1747,24 @@ index b8b76fc..1dbbe31 100644
 +        return;
 +    }
  
++    // Guest-controlled sizes: a zero packet count or a buffer too small for
++    // its PacketInfo array would underflow BufferManager arithmetic.
++    const u64 recv_info_bytes = static_cast<u64>(recv_buff_packet_count) * 8;
++    const u64 send_info_bytes = static_cast<u64>(send_buff_packet_count) * 8;
++    const u64 layout_bytes = (shared_mode ? 0x30 : 0) + recv_buff_size + send_buff_size;
++    if (recv_buff_packet_count == 0 || send_buff_packet_count == 0 ||
++        recv_buff_size <= recv_info_bytes || send_buff_size <= send_info_bytes ||
++        layout_bytes > shared_memory->GetSize()) {
++        LOG_ERROR(Service_IR,
++                  "ir:USER Initialize{} invalid sizes shared={} recv={}/{} send={}/{} "
++                  "shared_memory={}",
++                  shared_mode ? "IrNopShared" : "IrNop", shared_buff_size, recv_buff_size,
++                  recv_buff_packet_count, send_buff_size, send_buff_packet_count,
++                  shared_memory->GetSize());
++        rb.Push(Result(ErrorDescription::InvalidSize, ErrorModule::IR,
++                       ErrorSummary::InvalidArgument, ErrorLevel::Status));
++        return;
++    }
      shared_memory->SetName("IR_USER: shared memory");
 +    // Shared mode layout: header (0x10) + receive BufferInfo (0x10) +
 +    // receive buffer + send BufferInfo + send buffer.
@@ -1502,6 +1797,7 @@ index b8b76fc..1dbbe31 100644
 +        state.send_buff_size = send_buff_size;
 +        state.rx_queue.clear();
 +        state.rx_queue_bytes = 0;
++        state.pending_packets.Clear();
 +        state.WriteHeaderLocked();
 +    }
      rb.Push(ResultSuccess);
@@ -1575,7 +1871,7 @@ index b8b76fc..1dbbe31 100644
      u8* shared_memory_ptr = shared_memory->GetPointer();
      if (device_id == 1) {
          // These values are observed on a New 3DS. The meaning of them is unclear.
-@@ -320,7 +543,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -320,7 +646,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
          extra_hid->OnConnect();
          conn_status_event->Signal();
      } else {
@@ -1584,7 +1880,7 @@ index b8b76fc..1dbbe31 100644
          shared_memory_ptr[offsetof(SharedMemoryHeader, connection_status)] = 1;
          shared_memory_ptr[offsetof(SharedMemoryHeader, trying_to_connect_status)] = 2;
      }
-@@ -328,7 +551,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -328,7 +654,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
      rb.Push(ResultSuccess);
  
@@ -1593,7 +1889,7 @@ index b8b76fc..1dbbe31 100644
  }
  
  void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
-@@ -337,7 +560,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
+@@ -337,7 +663,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(receive_event);
  
@@ -1602,7 +1898,7 @@ index b8b76fc..1dbbe31 100644
  }
  
  void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
-@@ -346,24 +569,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
+@@ -346,24 +672,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(send_event);
  
@@ -1648,7 +1944,7 @@ index b8b76fc..1dbbe31 100644
  }
  
  void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
-@@ -372,22 +611,32 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
+@@ -372,42 +714,181 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(conn_status_event);
  
@@ -1669,6 +1965,7 @@ index b8b76fc..1dbbe31 100644
 +        bridge_state->receive_buffer.reset();
 +        bridge_state->rx_queue.clear();
 +        bridge_state->rx_queue_bytes = 0;
++        bridge_state->pending_packets.Clear();
 +    } else if (connected_device) {
          extra_hid->OnDisconnect();
 -        connected_device = false;
@@ -1686,15 +1983,30 @@ index b8b76fc..1dbbe31 100644
  }
  
  void IR_USER::SendIrNop(Kernel::HLERequestContext& ctx) {
-@@ -397,17 +646,128 @@ void IR_USER::SendIrNop(Kernel::HLERequestContext& ctx) {
-     ASSERT(size == buffer.size());
+     IPC::RequestParser rp(ctx);
+-    const u32 size = rp.Pop<u32>();
++    const u32 requested_size = rp.Pop<u32>();
+     std::vector<u8> buffer = rp.PopStaticBuffer();
+-    ASSERT(size == buffer.size());
++    if (requested_size != buffer.size()) {
++        LOG_WARNING(Service_IR, "ir:USER SendIrNop size={} but static buffer is {} bytes",
++                    requested_size, buffer.size());
++        buffer.resize(std::min<std::size_t>(requested_size, buffer.size()));
++    }
++    const u32 size = static_cast<u32>(buffer.size());
  
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
 +    if (IRBridge::Instance().Enabled()) {
 +        bool connected;
 +        {
 +            std::lock_guard lock(bridge_state->mutex);
-+            connected = bridge_state->bridge_connected;
++            // Allow sending while we have required a connection and the
++            // link is up, even if the peer game momentarily disconnected
++            // (distributor disconnect/reconnect between gifts): real IR
++            // emission does not need the peer's handshake, and the peer
++            // queues what it receives.
++            connected = bridge_state->bridge_connected ||
++                        (bridge_state->local_required && IRBridge::Instance().LinkUp());
 +        }
 +        if (connected && IRBridge::Instance().SendIrUser(buffer)) {
 +            send_event->Signal();
@@ -1714,10 +2026,11 @@ index b8b76fc..1dbbe31 100644
      } else {
 -        LOG_ERROR(Service_IR, "not connected");
 +        LOG_ERROR(Service_IR, "ir:USER SendIrNop not connected");
-+        rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
-+                       ErrorSummary::InvalidState, ErrorLevel::Status));
-+    }
-+
+         rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
+                        ErrorSummary::InvalidState, ErrorLevel::Status));
+     }
+ 
+-    LOG_TRACE(Service_IR, "called, data={}", fmt::format("{:02x}", fmt::join(buffer, " ")));
 +    LOG_TRACE(Service_IR, "ir:USER SendIrNop data={}",
 +              fmt::format("{:02x}", fmt::join(buffer, " ")));
 +}
@@ -1741,7 +2054,13 @@ index b8b76fc..1dbbe31 100644
 +        bool connected;
 +        {
 +            std::lock_guard lock(bridge_state->mutex);
-+            connected = bridge_state->bridge_connected;
++            // Allow sending while we have required a connection and the
++            // link is up, even if the peer game momentarily disconnected
++            // (distributor disconnect/reconnect between gifts): real IR
++            // emission does not need the peer's handshake, and the peer
++            // queues what it receives.
++            connected = bridge_state->bridge_connected ||
++                        (bridge_state->local_required && IRBridge::Instance().LinkUp());
 +        }
 +        if (connected && IRBridge::Instance().SendIrUser(buffer)) {
 +            send_event->Signal();
@@ -1757,25 +2076,30 @@ index b8b76fc..1dbbe31 100644
 +        rb.Push(ResultSuccess);
 +    } else {
 +        LOG_ERROR(Service_IR, "ir:USER SendIrNopLarge not connected");
-         rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
-                        ErrorSummary::InvalidState, ErrorLevel::Status));
-     }
++        rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
++                       ErrorSummary::InvalidState, ErrorLevel::Status));
++    }
 +    LOG_INFO(Service_IR, "ir:USER SendIrNopLarge size={}", size);
 +}
- 
--    LOG_TRACE(Service_IR, "called, data={}", fmt::format("{:02x}", fmt::join(buffer, " ")));
++
 +namespace {
-+// Pops one received payload for ReceiveIrnop-style reads. Requires no lock;
-+// takes the state lock itself. Returns empty if nothing is queued.
-+std::vector<u8> PopReceivedPayload(IR_USER::BridgeState& state) {
++// Pops up to `size` bytes of received payload for ReceiveIrnop-style reads,
++// keeping any remainder queued for the next read instead of truncating it.
++// Takes the state lock itself. Returns empty if nothing is queued.
++std::vector<u8> PopReceivedPayload(IR_USER::BridgeState& state, std::size_t size) {
 +    std::lock_guard lock(state.mutex);
-+    if (!state.rx_queue.empty()) {
-+        std::vector<u8> payload = std::move(state.rx_queue.front());
-+        state.rx_queue_bytes -= payload.size();
-+        state.rx_queue.pop_front();
-+        return payload;
++    if (state.rx_queue.empty() || size == 0) {
++        return {};
 +    }
-+    return {};
++    std::vector<u8>& front = state.rx_queue.front();
++    const std::size_t count = std::min(size, front.size());
++    std::vector<u8> payload(front.begin(), front.begin() + count);
++    state.rx_queue_bytes -= count;
++    front.erase(front.begin(), front.begin() + count);
++    if (front.empty()) {
++        state.rx_queue.pop_front();
++    }
++    return payload;
 +}
 +} // namespace
 +
@@ -1786,10 +2110,7 @@ index b8b76fc..1dbbe31 100644
 +    // read the receive buffer directly and should not need this.
 +    IPC::RequestParser rp(ctx);
 +    const u32 size = rp.Pop<u32>();
-+    std::vector<u8> payload = PopReceivedPayload(*bridge_state);
-+    if (payload.size() > size) {
-+        payload.resize(size);
-+    }
++    std::vector<u8> payload = PopReceivedPayload(*bridge_state, size);
 +    IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
 +    rb.Push(ResultSuccess);
 +    rb.Push(static_cast<u32>(payload.size()));
@@ -1802,10 +2123,7 @@ index b8b76fc..1dbbe31 100644
 +    IPC::RequestParser rp(ctx);
 +    const u32 size = rp.Pop<u32>();
 +    Kernel::MappedBuffer& mapped = rp.PopMappedBuffer();
-+    std::vector<u8> payload = PopReceivedPayload(*bridge_state);
-+    if (payload.size() > size) {
-+        payload.resize(size);
-+    }
++    std::vector<u8> payload = PopReceivedPayload(*bridge_state, size);
 +    if (!payload.empty()) {
 +        mapped.Write(payload.data(), 0, payload.size());
 +    }
@@ -1817,7 +2135,7 @@ index b8b76fc..1dbbe31 100644
  }
  
  void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
-@@ -416,46 +776,228 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
+@@ -416,46 +897,241 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
  
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
  
@@ -1827,6 +2145,9 @@ index b8b76fc..1dbbe31 100644
 +        std::lock_guard lock(bridge_state->mutex);
 +        if (bridge_state->receive_buffer) {
 +            released = bridge_state->receive_buffer->Release(count);
++            if (released) {
++                DrainPendingLocked(*bridge_state);
++            }
 +        }
 +    }
 +    if (released) {
@@ -1839,7 +2160,7 @@ index b8b76fc..1dbbe31 100644
      }
  
 -    LOG_TRACE(Service_IR, "called, count={}", count);
-+    LOG_TRACE(Service_IR, "ir:USER ReleaseReceivedData count={}", count);
++    LOG_INFO(Service_IR, "ir:USER ReleaseReceivedData count={} released={}", count, released);
 +}
 +
 +void IR_USER::ClearReceiveBuffer(Kernel::HLERequestContext& ctx) {
@@ -1850,6 +2171,7 @@ index b8b76fc..1dbbe31 100644
 +        }
 +        bridge_state->rx_queue.clear();
 +        bridge_state->rx_queue_bytes = 0;
++        bridge_state->pending_packets.Clear();
 +    }
 +    IPC::RequestBuilder rb(ctx, 0x03, 1, 0);
 +    rb.Push(ResultSuccess);
@@ -1900,9 +2222,8 @@ index b8b76fc..1dbbe31 100644
 +    rb.Push(ResultSuccess);
 +    LOG_INFO(Service_IR, "ir:USER AutoConnection called (bridge {})",
 +             IRBridge::Instance().Enabled() ? "enabled" : "disabled");
- }
- 
--IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
++}
++
 +void IR_USER::AnyConnection(Kernel::HLERequestContext& ctx) {
 +    if (IRBridge::Instance().Enabled()) {
 +        std::lock_guard lock(bridge_state->mutex);
@@ -1917,16 +2238,26 @@ index b8b76fc..1dbbe31 100644
 +}
 +
 +void IR_USER::GetLatestReceiveErrorResult(Kernel::HLERequestContext& ctx) {
++    u32 value;
++    {
++        std::lock_guard lock(bridge_state->mutex);
++        value = bridge_state->latest_receive_error;
++    }
 +    IPC::RequestBuilder rb(ctx, 0x11, 2, 0);
 +    rb.Push(ResultSuccess);
-+    rb.Push<u32>(0);
++    rb.Push<u32>(value);
 +    LOG_DEBUG(Service_IR, "ir:USER GetLatestReceiveErrorResult called");
 +}
 +
 +void IR_USER::GetLatestSendErrorResult(Kernel::HLERequestContext& ctx) {
++    u32 value;
++    {
++        std::lock_guard lock(bridge_state->mutex);
++        value = bridge_state->latest_send_error;
++    }
 +    IPC::RequestBuilder rb(ctx, 0x12, 2, 0);
 +    rb.Push(ResultSuccess);
-+    rb.Push<u32>(0);
++    rb.Push<u32>(value);
 +    LOG_DEBUG(Service_IR, "ir:USER GetLatestSendErrorResult called");
 +}
 +
@@ -1964,9 +2295,8 @@ index b8b76fc..1dbbe31 100644
 +        std::lock_guard lock(bridge_state->mutex);
 +        total = bridge_state->recv_buff_size;
 +        if (bridge_state->receive_buffer) {
-+            // Approximation: report packet counts scaled by buffer size is
-+            // not meaningful, so report used = queued packets, free = rest.
-+            used = bridge_state->receive_buffer->PacketCount();
++            total = bridge_state->receive_buffer->DataCapacity();
++            used = bridge_state->receive_buffer->UsedDataBytes();
 +        }
 +    }
 +    IPC::RequestBuilder rb(ctx, 0x15, 3, 0);
@@ -2015,8 +2345,9 @@ index b8b76fc..1dbbe31 100644
 +    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
 +    rb.Push(ResultSuccess);
 +    LOG_INFO(Service_IR, "ir:USER SetOwnMachineId machine_id={}", machine_id);
-+}
-+
+ }
+ 
+-IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
 +IR_USER::IR_USER(Core::System& system)
 +    : ServiceFramework("ir:USER", 1), bridge_state(std::make_shared<BridgeState>()) {
      const FunctionInfo functions[] = {
@@ -2067,7 +2398,7 @@ index b8b76fc..1dbbe31 100644
          // clang-format on
      };
      RegisterHandlers(functions);
-@@ -469,10 +1011,116 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
+@@ -469,10 +1145,132 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
  
      extra_hid = std::make_unique<ExtraHID>([this](std::span<const u8> data) { PutToReceive(data); },
                                             system.CoreTiming(), system.Movie());
@@ -2118,10 +2449,18 @@ index b8b76fc..1dbbe31 100644
 +            }
 +            using IrBridgeProtocol::ControlMessage;
 +            switch (message) {
-+            case ControlMessage::Hello:
-+                LOG_INFO(Service_IR, "ir:USER bridge peer hello, peer role={}",
-+                         payload.empty() ? 0 : payload[0]);
++            case ControlMessage::Hello: {
++                const int peer_role = payload.empty() ? 0 : payload[0];
++                LOG_INFO(Service_IR, "ir:USER bridge peer hello, peer role={} our role={}",
++                         peer_role, IRBridge::Instance().IsHost() ? 1 : 2);
++                if (peer_role == (IRBridge::Instance().IsHost() ? 1 : 2)) {
++                    LOG_WARNING(Service_IR,
++                                "ir:USER bridge both sides report same role {}; "
++                                "check AZAHAR_IR_BRIDGE host/client assignment",
++                                peer_role);
++                }
 +                break;
++            }
 +            case ControlMessage::IrUserRequire:
 +                state->peer_required = true;
 +                LOG_INFO(Service_IR, "ir:USER bridge peer RequireConnection device_id={}",
@@ -2133,6 +2472,11 @@ index b8b76fc..1dbbe31 100644
 +            case ControlMessage::IrUserDisconnect:
 +            case ControlMessage::IrUserFinalize:
 +                state->peer_required = false;
++                // Drop stale queued data so it cannot leak into the next
++                // gift/session after the peer reconnects.
++                state->rx_queue.clear();
++                state->rx_queue_bytes = 0;
++                state->pending_packets.Clear();
 +                state->SetBridgeConnectedLocked(false);
 +                break;
 +            }
@@ -2159,6 +2503,9 @@ index b8b76fc..1dbbe31 100644
 +                    }
 +                } else {
 +                    state->peer_required = false;
++                    state->rx_queue.clear();
++                    state->rx_queue_bytes = 0;
++                    state->pending_packets.Clear();
 +                    state->SetBridgeConnectedLocked(false);
 +                }
 +            }
