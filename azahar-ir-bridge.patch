@@ -212,10 +212,10 @@ index 1992720..930d183 100644
      ir_user->InstallAsService(service_manager);
 diff --git a/src/core/hle/service/ir/ir_bridge.cpp b/src/core/hle/service/ir/ir_bridge.cpp
 new file mode 100644
-index 0000000..2a0e096
+index 0000000..1077d61
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge.cpp
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,536 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -266,9 +266,20 @@ index 0000000..2a0e096
 +    boost::asio::steady_timer retry_timer{io};
 +    FrameParser parser;
 +    std::array<u8, 16384> read_buffer{};
-+    std::deque<std::vector<u8>> write_queue;
++    // Frames are shared_ptr so an in-flight async_write keeps its buffer
++    // alive even if the queue is cleared on disconnect before the write
++    // completion handler runs (Asio requires the buffer to stay valid
++    // until the handler is invoked).
++    std::deque<std::shared_ptr<const std::vector<u8>>> write_queue;
 +    std::size_t write_queue_bytes = 0;
 +    bool writing = false;
++    bool accepting = false;
++    bool connecting = false;
++    // Token of the current connection; see LinkGeneration. Every async
++    // completion and posted send captures it and must ignore itself when
++    // it no longer matches, so work belonging to a dead connection can
++    // never close, corrupt or deliver into its replacement.
++    LinkGeneration link_generation;
 +    // Role actually in effect; may flip from the configured one when both
 +    // instances were started with the same AZAHAR_IR_BRIDGE value (see
 +    // StartAccept/StartConnect fallback). Read from emulator threads.
@@ -362,6 +373,9 @@ index 0000000..2a0e096
 +    }
 +
 +    void StartAccept() {
++        if (accepting || socket) {
++            return;
++        }
 +        boost::system::error_code ec;
 +        if (!acceptor) {
 +            acceptor = std::make_unique<tcp::acceptor>(io);
@@ -392,8 +406,10 @@ index 0000000..2a0e096
 +            LOG_INFO(Service_IR, "IR bridge: host listening on port {}, waiting for client", port);
 +        }
 +        auto new_socket = std::make_shared<tcp::socket>(io);
++        accepting = true;
 +        acceptor->async_accept(
 +            *new_socket, [this, new_socket](const boost::system::error_code& ec) {
++                accepting = false;
 +                if (ec) {
 +                    if (ec != boost::asio::error::operation_aborted) {
 +                        LOG_WARNING(Service_IR, "IR bridge: accept failed: {}", ec.message());
@@ -406,16 +422,26 @@ index 0000000..2a0e096
 +    }
 +
 +    void StartConnect() {
-+        auto new_socket = std::make_shared<tcp::socket>(io);
-+        boost::system::error_code ec;
-+        const auto address = boost::asio::ip::make_address(addr, ec);
-+        if (ec) {
-+            LOG_ERROR(Service_IR, "IR bridge: invalid AZAHAR_IR_BRIDGE_ADDR='{}': {}", addr,
-+                      ec.message());
++        if (connecting || socket) {
 +            return;
 +        }
++        auto new_socket = std::make_shared<tcp::socket>(io);
++        boost::system::error_code ec;
++        auto address = boost::asio::ip::make_address(addr, ec);
++        if (ec) {
++            // A typo in the settings address must not silently disable the
++            // bridge forever: the supported setup is two instances on this
++            // machine, so fall back to loopback and say so loudly.
++            LOG_ERROR(Service_IR,
++                      "IR bridge: invalid address '{}' ({}); falling back to 127.0.0.1", addr,
++                      ec.message());
++            addr = "127.0.0.1";
++            address = boost::asio::ip::make_address(addr, ec);
++        }
++        connecting = true;
 +        new_socket->async_connect(tcp::endpoint(address, port),
 +                                  [this, new_socket](const boost::system::error_code& ec) {
++                                      connecting = false;
 +                                      if (ec) {
 +                                          ++connect_failures;
 +                                          LOG_DEBUG(Service_IR,
@@ -460,6 +486,15 @@ index 0000000..2a0e096
 +    }
 +
 +    void OnConnected(tcp::socket&& new_socket) {
++        if (socket) {
++            // Never replace a live connection: the old socket's pending
++            // read/write completions would land on the new one.
++            LOG_WARNING(Service_IR, "IR bridge: extra connection while link up, closing it");
++            boost::system::error_code ec;
++            new_socket.close(ec);
++            return;
++        }
++        const LinkGeneration::Token generation = link_generation.Begin();
 +        socket = std::make_unique<tcp::socket>(std::move(new_socket));
 +        boost::system::error_code ec;
 +        socket->set_option(tcp::no_delay(true), ec);
@@ -474,15 +509,19 @@ index 0000000..2a0e096
 +        const u8 hello_payload[] = {static_cast<u8>(ControlMessage::Hello),
 +                                    static_cast<u8>(role == Role::Host ? 1 : 2)};
 +        QueueFrame(EncodeFrame(Channel::Control,
-+                               std::span<const u8>{hello_payload, sizeof(hello_payload)}));
++                               std::span<const u8>{hello_payload, sizeof(hello_payload)}),
++                   generation);
 +        NotifyLink(true);
-+        StartRead();
++        StartRead(generation);
 +    }
 +
-+    void OnDisconnected(const std::string& reason) {
-+        if (!socket) {
++    void OnDisconnected(const std::string& reason, LinkGeneration::Token generation) {
++        if (!link_generation.IsCurrent(generation) || !socket) {
++            // Stale completion from a connection that has already been
++            // replaced; it must not tear down the new link.
 +            return;
 +        }
++        link_generation.Invalidate();
 +        boost::system::error_code ec;
 +        socket->close(ec);
 +        socket.reset();
@@ -500,28 +539,30 @@ index 0000000..2a0e096
 +        }
 +    }
 +
-+    void StartRead() {
-+        if (!socket) {
++    void StartRead(LinkGeneration::Token generation) {
++        if (!socket || !link_generation.IsCurrent(generation)) {
 +            return;
 +        }
-+        socket->async_read_some(boost::asio::buffer(read_buffer),
-+                                [this](const boost::system::error_code& ec, std::size_t size) {
-+                                    if (ec) {
-+                                        OnDisconnected(ec.message());
-+                                        return;
-+                                    }
-+                                    std::vector<Frame> frames;
-+                                    if (!parser.Feed(
-+                                            std::span<const u8>{read_buffer.data(), size},
-+                                            frames)) {
-+                                        OnDisconnected("protocol error");
-+                                        return;
-+                                    }
-+                                    for (const Frame& frame : frames) {
-+                                        Dispatch(frame);
-+                                    }
-+                                    StartRead();
-+                                });
++        socket->async_read_some(
++            boost::asio::buffer(read_buffer),
++            [this, generation](const boost::system::error_code& ec, std::size_t size) {
++                if (!link_generation.IsCurrent(generation)) {
++                    return;
++                }
++                if (ec) {
++                    OnDisconnected(ec.message(), generation);
++                    return;
++                }
++                std::vector<Frame> frames;
++                if (!parser.Feed(std::span<const u8>{read_buffer.data(), size}, frames)) {
++                    OnDisconnected("protocol error", generation);
++                    return;
++                }
++                for (const Frame& frame : frames) {
++                    Dispatch(frame);
++                }
++                StartRead(generation);
++            });
 +    }
 +
 +    void Dispatch(const Frame& frame) {
@@ -588,8 +629,10 @@ index 0000000..2a0e096
 +    }
 +
 +    // io_thread only
-+    void QueueFrame(std::vector<u8> frame) {
-+        if (!socket) {
++    void QueueFrame(std::vector<u8> frame, LinkGeneration::Token generation) {
++        if (!socket || !link_generation.IsCurrent(generation)) {
++            LOG_DEBUG(Service_IR, "IR bridge: dropping {} byte frame from a dead connection",
++                      frame.size());
 +            return;
 +        }
 +        // Bound queued output: a distributor blasting Wonder Card data at a
@@ -603,43 +646,57 @@ index 0000000..2a0e096
 +            return;
 +        }
 +        write_queue_bytes += frame.size();
-+        write_queue.push_back(std::move(frame));
++        write_queue.push_back(
++            std::make_shared<const std::vector<u8>>(std::move(frame)));
 +        if (!writing) {
-+            StartWrite();
++            StartWrite(generation);
 +        }
 +    }
 +
-+    void StartWrite() {
-+        if (!socket || write_queue.empty()) {
++    void StartWrite(LinkGeneration::Token generation) {
++        if (!socket || write_queue.empty() || !link_generation.IsCurrent(generation)) {
 +            writing = false;
 +            return;
 +        }
 +        writing = true;
-+        boost::asio::async_write(*socket, boost::asio::buffer(write_queue.front()),
-+                                 [this](const boost::system::error_code& ec, std::size_t) {
-+                                     if (ec) {
-+                                         OnDisconnected(ec.message());
-+                                         return;
-+                                     }
-+                                     write_queue_bytes -= write_queue.front().size();
-+                                     write_queue.pop_front();
-+                                     StartWrite();
-+                                 });
++        // Capture the frame itself: the buffer must outlive queue clears,
++        // and the completion must only pop the frame it actually wrote.
++        const auto frame = write_queue.front();
++        boost::asio::async_write(
++            *socket, boost::asio::buffer(*frame),
++            [this, generation, frame](const boost::system::error_code& ec, std::size_t) {
++                if (!link_generation.IsCurrent(generation)) {
++                    return;
++                }
++                if (ec) {
++                    OnDisconnected(ec.message(), generation);
++                    return;
++                }
++                if (!write_queue.empty() && write_queue.front() == frame) {
++                    write_queue_bytes -= frame->size();
++                    write_queue.pop_front();
++                }
++                StartWrite(generation);
++            });
 +    }
 +
 +    bool Send(Channel channel, std::span<const u8> payload, const char* what) {
 +        if (!Enabled()) {
 +            return false;
 +        }
-+        if (!link_up) {
++        // Capture the connection this payload belongs to. If the link
++        // drops and reconnects before the posted frame runs, QueueFrame
++        // drops it instead of delivering a stale payload to the new peer.
++        const LinkGeneration::Token generation = link_generation.Current();
++        if (!link_up || !link_generation.IsCurrent(generation)) {
 +            LOG_DEBUG(Service_IR, "IR bridge: dropping {} {} bytes, link down", what,
 +                      payload.size());
 +            return false;
 +        }
 +        LOG_INFO(Service_IR, "IR bridge: tx {} {} bytes", what, payload.size());
 +        auto frame = EncodeFrame(channel, payload);
-+        boost::asio::post(io, [this, frame = std::move(frame)]() mutable {
-+            QueueFrame(std::move(frame));
++        boost::asio::post(io, [this, generation, frame = std::move(frame)]() mutable {
++            QueueFrame(std::move(frame), generation);
 +        });
 +        return true;
 +    }
@@ -781,10 +838,10 @@ index 0000000..0674dea
 +} // namespace Service::IR
 diff --git a/src/core/hle/service/ir/ir_bridge_protocol.h b/src/core/hle/service/ir/ir_bridge_protocol.h
 new file mode 100644
-index 0000000..c4dae4d
+index 0000000..457327e
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge_protocol.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,231 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -803,6 +860,7 @@ index 0000000..c4dae4d
 +//   u8  payload[total_length - 1]
 +
 +#include <algorithm>
++#include <atomic>
 +#include <cstddef>
 +#include <deque>
 +#include <cstdint>
@@ -972,6 +1030,46 @@ index 0000000..c4dae4d
 +    std::size_t bytes = 0;
 +    std::size_t dropped_packets = 0;
 +    std::size_t dropped_bytes = 0;
++};
++
++/// Generation token for one bridge connection.
++///
++/// Async read/write completions, posted sends and disconnect handling for a
++/// connection can all be delivered after that connection has already been
++/// replaced by a reconnect (peer closed mid-write and came straight back).
++/// Acting on such a stale completion would close the *new* connection, pop
++/// its write queue, start a second concurrent read/write on it, or deliver
++/// a payload queued for the old peer to the new one. Every completion
++/// therefore captures the token of the connection it belongs to and must
++/// check IsCurrent() before touching shared state.
++///
++/// Begin() is called when a connection comes up, Invalidate() when it goes
++/// down (after which no captured token is current until the next Begin()).
++/// Tokens are monotonic and never reused, so there is no ABA case. Begin()
++/// and Invalidate() are called from the bridge io thread only; IsCurrent()
++/// and Current() may be called from any thread (senders capture Current()).
++class LinkGeneration {
++public:
++    using Token = std::uint64_t;
++
++    Token Begin() {
++        return current.fetch_add(1, std::memory_order_acq_rel) + 1;
++    }
++
++    void Invalidate() {
++        current.fetch_add(1, std::memory_order_acq_rel);
++    }
++
++    bool IsCurrent(Token token) const {
++        return token != 0 && token == current.load(std::memory_order_acquire);
++    }
++
++    Token Current() const {
++        return current.load(std::memory_order_acquire);
++    }
++
++private:
++    std::atomic<Token> current{0};
 +};
 +
 +} // namespace IrBridgeProtocol
