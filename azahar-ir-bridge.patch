@@ -1669,7 +1669,7 @@ index dd0b03e..b6517a6 100644
  BOOST_CLASS_EXPORT_KEY(Service::IR::IR_U)
 +SERVICE_CONSTRUCT(Service::IR::IR_U)
 diff --git a/src/core/hle/service/ir/ir_user.cpp b/src/core/hle/service/ir/ir_user.cpp
-index b8b76fc..f66ecd9 100644
+index b8b76fc..c1a7782 100644
 --- a/src/core/hle/service/ir/ir_user.cpp
 +++ b/src/core/hle/service/ir/ir_user.cpp
 @@ -2,7 +2,11 @@
@@ -1750,7 +1750,7 @@ index b8b76fc..f66ecd9 100644
      /**
       * Release packets from the tail of the buffer
       * @params count Numbers of packets to release.
-@@ -227,54 +276,237 @@ private:
+@@ -227,54 +276,251 @@ private:
      friend class boost::serialization::access;
  };
  
@@ -1813,6 +1813,12 @@ index b8b76fc..f66ecd9 100644
 +    u8 device_id = 0;
 +    u8 machine_id = 0;
 +    u8 network_id = 0;
++    // True once the game set its own id via SetOwnMachineId. An explicit id
++    // is the game's choice and must survive role negotiation; an automatic
++    // id is just the role default (host=1, client=2) and must follow the
++    // *effective* role, which same-role fallback can flip after the id was
++    // first assigned (both-client/both-host misconfiguration).
++    bool machine_id_explicit = false;
 +    u8 connection_status = 0;
 +    u8 trying_status = 0;
 +    u8 connection_role = 0;
@@ -1861,8 +1867,12 @@ index b8b76fc..f66ecd9 100644
 +            connection_status = 2;
 +            trying_status = 0;
 +            connection_role = IRBridge::Instance().IsHost() ? 1 : 2;
-+            if (machine_id == 0) {
-+                machine_id = IRBridge::Instance().IsHost() ? 1 : 2;
++            if (!machine_id_explicit) {
++                // Re-derive from the effective role every time: Require may
++                // have assigned the default before same-role fallback
++                // flipped this instance host<->client, which left both
++                // sides with the same network_id.
++                machine_id = connection_role;
 +            }
 +            network_id = machine_id;
 +        } else {
@@ -1900,6 +1910,10 @@ index b8b76fc..f66ecd9 100644
 +        bridge_state->peer_required = false;
 +        bridge_state->connection_status = 0;
 +        bridge_state->trying_status = 0;
++        bridge_state->connection_role = 0;
++        bridge_state->machine_id = 0;
++        bridge_state->network_id = 0;
++        bridge_state->machine_id_explicit = false;
 +        bridge_state->rx_queue.clear();
 +        bridge_state->rx_queue_bytes = 0;
 +        bridge_state->pending_packets.Clear();
@@ -2029,7 +2043,7 @@ index b8b76fc..f66ecd9 100644
      IPC::RequestParser rp(ctx);
      const u32 shared_buff_size = rp.Pop<u32>();
      const u32 recv_buff_size = rp.Pop<u32>();
-@@ -282,32 +514,126 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
+@@ -282,32 +528,126 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
      const u32 send_buff_size = rp.Pop<u32>();
      const u32 send_buff_packet_count = rp.Pop<u32>();
      const u8 baud_rate = rp.Pop<u8>();
@@ -2137,15 +2151,15 @@ index b8b76fc..f66ecd9 100644
 +            std::lock_guard lock(bridge_state->mutex);
 +            bridge_state->local_required = true;
 +            bridge_state->device_id = device_id;
-+            if (bridge_state->machine_id == 0) {
++            if (!bridge_state->machine_id_explicit && bridge_state->machine_id == 0) {
 +                bridge_state->machine_id = IRBridge::Instance().IsHost() ? 1 : 2;
 +            }
-+            machine_id = bridge_state->machine_id;
 +            if (IRBridge::Instance().LinkUp()) {
 +                bridge_state->SetBridgeConnectedLocked(true);
 +            } else {
 +                bridge_state->SetBridgeConnectedLocked(false);
 +            }
++            machine_id = bridge_state->machine_id;
 +        }
 +        connected_device = true;
 +        const u8 payload[] = {device_id, machine_id};
@@ -2169,7 +2183,7 @@ index b8b76fc..f66ecd9 100644
      u8* shared_memory_ptr = shared_memory->GetPointer();
      if (device_id == 1) {
          // These values are observed on a New 3DS. The meaning of them is unclear.
-@@ -320,7 +646,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -320,7 +660,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
          extra_hid->OnConnect();
          conn_status_event->Signal();
      } else {
@@ -2178,7 +2192,7 @@ index b8b76fc..f66ecd9 100644
          shared_memory_ptr[offsetof(SharedMemoryHeader, connection_status)] = 1;
          shared_memory_ptr[offsetof(SharedMemoryHeader, trying_to_connect_status)] = 2;
      }
-@@ -328,7 +654,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -328,7 +668,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
      rb.Push(ResultSuccess);
  
@@ -2187,7 +2201,7 @@ index b8b76fc..f66ecd9 100644
  }
  
  void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
-@@ -337,7 +663,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
+@@ -337,7 +677,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(receive_event);
  
@@ -2196,7 +2210,7 @@ index b8b76fc..f66ecd9 100644
  }
  
  void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
-@@ -346,24 +672,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
+@@ -346,24 +686,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(send_event);
  
@@ -2242,7 +2256,7 @@ index b8b76fc..f66ecd9 100644
  }
  
  void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
-@@ -372,42 +714,181 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
+@@ -372,42 +728,185 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(conn_status_event);
  
@@ -2257,6 +2271,10 @@ index b8b76fc..f66ecd9 100644
 +        std::lock_guard lock(bridge_state->mutex);
 +        bridge_state->local_required = false;
 +        bridge_state->peer_required = false;
++        bridge_state->connection_role = 0;
++        bridge_state->machine_id = 0;
++        bridge_state->network_id = 0;
++        bridge_state->machine_id_explicit = false;
 +        bridge_state->SetBridgeConnectedLocked(false);
 +        bridge_state->initialized = false;
 +        bridge_state->shared_memory.reset();
@@ -2433,7 +2451,7 @@ index b8b76fc..f66ecd9 100644
  }
  
  void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
-@@ -416,46 +897,241 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
+@@ -416,46 +915,247 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
  
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
  
@@ -2506,11 +2524,11 @@ index b8b76fc..f66ecd9 100644
 +        {
 +            std::lock_guard lock(bridge_state->mutex);
 +            bridge_state->local_required = true;
-+            if (bridge_state->machine_id == 0) {
++            if (!bridge_state->machine_id_explicit && bridge_state->machine_id == 0) {
 +                bridge_state->machine_id = IRBridge::Instance().IsHost() ? 1 : 2;
 +            }
-+            machine_id = bridge_state->machine_id;
 +            bridge_state->SetBridgeConnectedLocked(IRBridge::Instance().LinkUp());
++            machine_id = bridge_state->machine_id;
 +        }
 +        connected_device = true;
 +        const u8 payload[] = {0, machine_id};
@@ -2638,11 +2656,17 @@ index b8b76fc..f66ecd9 100644
 +    {
 +        std::lock_guard lock(bridge_state->mutex);
 +        bridge_state->machine_id = machine_id;
++        bridge_state->machine_id_explicit = true;
++        // Received IRNOP packets carry our network_id as destination, so it
++        // must follow the game's chosen id immediately; otherwise a game
++        // filtering on its own id discards every packet as someone else's.
++        bridge_state->network_id = machine_id;
 +        bridge_state->WriteHeaderLocked();
 +    }
 +    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
 +    rb.Push(ResultSuccess);
-+    LOG_INFO(Service_IR, "ir:USER SetOwnMachineId machine_id={}", machine_id);
++    LOG_INFO(Service_IR, "ir:USER SetOwnMachineId machine_id={} network_id={}", machine_id,
++             machine_id);
  }
  
 -IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
@@ -2696,7 +2720,7 @@ index b8b76fc..f66ecd9 100644
          // clang-format on
      };
      RegisterHandlers(functions);
-@@ -469,10 +1145,132 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
+@@ -469,10 +1169,132 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
  
      extra_hid = std::make_unique<ExtraHID>([this](std::span<const u8> data) { PutToReceive(data); },
                                             system.CoreTiming(), system.Movie());
