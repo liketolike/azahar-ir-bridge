@@ -212,10 +212,10 @@ index 1992720..930d183 100644
      ir_user->InstallAsService(service_manager);
 diff --git a/src/core/hle/service/ir/ir_bridge.cpp b/src/core/hle/service/ir/ir_bridge.cpp
 new file mode 100644
-index 0000000..1077d61
+index 0000000..0b5ed36
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge.cpp
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,559 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -694,10 +694,33 @@ index 0000000..1077d61
 +            return false;
 +        }
 +        LOG_INFO(Service_IR, "IR bridge: tx {} {} bytes", what, payload.size());
-+        auto frame = EncodeFrame(channel, payload);
-+        boost::asio::post(io, [this, generation, frame = std::move(frame)]() mutable {
-+            QueueFrame(std::move(frame), generation);
-+        });
++        if (channel == Channel::Control || payload.size() <= BridgeFrameChunkPayload) {
++            auto frame = EncodeFrame(channel, payload);
++            boost::asio::post(io, [this, generation, frame = std::move(frame)]() mutable {
++                QueueFrame(std::move(frame), generation);
++            });
++            return true;
++        }
++        // Split large guest sends into several frames. One frame above
++        // MaxFrameLength is a protocol error on the peer, which tears the
++        // link down and loses the whole payload after we reported success
++        // (probe P01); one frame above the peer's 256 KiB receive queue
++        // cap is dropped whole there (probe P02). The peer reassembles
++        // the byte stream from consecutive frames on the same channel, and
++        // the chunk size is a whole number of IRNOP packets, so ir:USER
++        // packet boundaries do not change. All chunks carry the same
++        // generation token: if the link drops mid-send the remaining
++        // chunks are dropped by QueueFrame instead of leaking into the
++        // next connection.
++        const auto chunks = SplitBridgePayload(payload);
++        LOG_INFO(Service_IR, "IR bridge: tx {} {} bytes split into {} frames", what,
++                 payload.size(), chunks.size());
++        for (const auto chunk : chunks) {
++            auto frame = EncodeFrame(channel, chunk);
++            boost::asio::post(io, [this, generation, frame = std::move(frame)]() mutable {
++                QueueFrame(std::move(frame), generation);
++            });
++        }
 +        return true;
 +    }
 +};
@@ -838,10 +861,10 @@ index 0000000..0674dea
 +} // namespace Service::IR
 diff --git a/src/core/hle/service/ir/ir_bridge_protocol.h b/src/core/hle/service/ir/ir_bridge_protocol.h
 new file mode 100644
-index 0000000..457327e
+index 0000000..4d7d01f
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge_protocol.h
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,282 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -884,6 +907,12 @@ index 0000000..457327e
 +};
 +
 +inline constexpr std::size_t MaxFrameLength = 1024 * 1024;
++// Largest payload one frame may carry (total_length includes the channel
++// byte). A guest send above this must be split into several frames by the
++// sender: encoding it as one frame makes the peer's parser reject the
++// length as a protocol error and tear the link down, while the sender has
++// already reported success (probe P01).
++inline constexpr std::size_t MaxFramePayload = MaxFrameLength - 1;
 +
 +struct Frame {
 +    Channel channel;
@@ -955,19 +984,64 @@ index 0000000..457327e
 +// into several packets on the receiving side instead of dropped.
 +inline constexpr std::size_t IrNopMaxPayload = 0x3FFF;
 +
-+/// Splits a payload into IRNOP-sized chunks (views into the original span).
-+inline std::vector<std::span<const std::uint8_t>> SplitIrNopPayload(
-+    std::span<const std::uint8_t> payload) {
++// Payload bytes per bridge frame when a guest send is split by the sender.
++// A whole number of IRNOP packets, so ir:USER packet boundaries are the
++// same as splitting the unsplit payload, and below the 256 KiB receive
++// queue caps on both ir:u and ir:USER, so one frame can never be dropped
++// whole for exceeding a queue cap (probe P02).
++inline constexpr std::size_t BridgeFrameChunkPayload = 16 * IrNopMaxPayload;
++static_assert(BridgeFrameChunkPayload <= MaxFramePayload);
++static_assert(BridgeFrameChunkPayload <= 256 * 1024);
++
++/// Splits a payload into chunks of at most max_chunk bytes (views into the
++/// original span). An empty payload stays one empty chunk, preserving the
++/// existing zero-length send behaviour. max_chunk == 0 yields no chunks;
++/// callers must treat that as "cannot carry any payload".
++inline std::vector<std::span<const std::uint8_t>> SplitPayload(
++    std::span<const std::uint8_t> payload, std::size_t max_chunk) {
 +    std::vector<std::span<const std::uint8_t>> chunks;
++    if (max_chunk == 0) {
++        return chunks;
++    }
 +    if (payload.empty()) {
 +        chunks.push_back(payload);
 +        return chunks;
 +    }
-+    for (std::size_t offset = 0; offset < payload.size(); offset += IrNopMaxPayload) {
-+        const std::size_t count = std::min(IrNopMaxPayload, payload.size() - offset);
++    for (std::size_t offset = 0; offset < payload.size(); offset += max_chunk) {
++        const std::size_t count = std::min(max_chunk, payload.size() - offset);
 +        chunks.push_back(payload.subspan(offset, count));
 +    }
 +    return chunks;
++}
++
++/// Splits a payload into IRNOP-sized chunks, optionally with a smaller
++/// limit when the guest receive buffer cannot hold a full-size packet.
++inline std::vector<std::span<const std::uint8_t>> SplitIrNopPayload(
++    std::span<const std::uint8_t> payload, std::size_t max_chunk = IrNopMaxPayload) {
++    return SplitPayload(payload, std::min(max_chunk, IrNopMaxPayload));
++}
++
++/// Splits a guest send into bridge-frame-sized chunks (sender side).
++inline std::vector<std::span<const std::uint8_t>> SplitBridgePayload(
++    std::span<const std::uint8_t> payload) {
++    return SplitPayload(payload, BridgeFrameChunkPayload);
++}
++
++/// Largest IRNOP payload whose framed packet (0xA5, dest, 1-2 byte length,
++/// payload, CRC-8: at most 5 bytes of overhead) fits in a guest receive
++/// buffer with the given data capacity. The game chooses that capacity in
++/// Initialize; when it is below one full 0x3FFF packet, splitting at
++/// 0x3FFF produces packets that can never enter the buffer and the whole
++/// transfer stalls in the pending queue (probe P07), so the receiver must
++/// split smaller instead. Returns 0 when not even a 1-byte payload fits.
++inline std::size_t IrNopChunkPayloadForCapacity(std::size_t data_capacity) {
++    if (data_capacity < 5) {
++        return 0;
++    }
++    if (data_capacity == 5) {
++        return 1; // short header: 3 + 1 payload + CRC
++    }
++    return std::min(IrNopMaxPayload, data_capacity - 5);
 +}
 +
 +/// Bounded FIFO of byte packets. Used to hold received IRNOP packets that
@@ -1074,10 +1148,10 @@ index 0000000..457327e
 +
 +} // namespace IrBridgeProtocol
 diff --git a/src/core/hle/service/ir/ir_u.cpp b/src/core/hle/service/ir/ir_u.cpp
-index ff71f86..1d0beb2 100644
+index ff71f86..8bc0fb6 100644
 --- a/src/core/hle/service/ir/ir_u.cpp
 +++ b/src/core/hle/service/ir/ir_u.cpp
-@@ -1,38 +1,504 @@
+@@ -1,38 +1,523 @@
 -// Copyright 2014 Citra Emulator Project
 +// Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
  // Licensed under GPLv2 or any later version
@@ -1196,13 +1270,32 @@ index ff71f86..1d0beb2 100644
 +        if (!alive) {
 +            return;
 +        }
-+        if (rx_queue_bytes + data.size() > MaxBufferedRxBytes) {
-+            LOG_WARNING(Service_IR, "ir:u rx buffer full, dropping {} bytes", data.size());
-+            return;
++        // Feed the queue in slices and drain between them. The 256 KiB
++        // cap bounds data buffered while no receive can consume it; it
++        // must not drop a whole large frame when a receive transfer is
++        // active and would have consumed it (probe P02). Slicing keeps
++        // the buffered total within the cap at every instant while an
++        // active fixed/variable receive takes arbitrarily large sends.
++        // Whatever still cannot be buffered (no receive, or the fixed
++        // receive filled up) is dropped with its byte count logged.
++        std::size_t offset = 0;
++        while (offset < data.size()) {
++            if (rx_queue_bytes >= MaxBufferedRxBytes) {
++                DrainRxQueueLocked();
++            }
++            if (rx_queue_bytes >= MaxBufferedRxBytes) {
++                LOG_WARNING(Service_IR,
++                            "ir:u rx buffer full, dropping {} of {} bytes", data.size() - offset,
++                            data.size());
++                return;
++            }
++            const std::size_t slice =
++                std::min(data.size() - offset, MaxBufferedRxBytes - rx_queue_bytes);
++            rx_queue.emplace_back(data.begin() + offset, data.begin() + offset + slice);
++            rx_queue_bytes += slice;
++            offset += slice;
++            DrainRxQueueLocked();
 +        }
-+        rx_queue.emplace_back(data.begin(), data.end());
-+        rx_queue_bytes += data.size();
-+        DrainRxQueueLocked();
 +    }
 +};
 +
@@ -1669,7 +1762,7 @@ index dd0b03e..b6517a6 100644
  BOOST_CLASS_EXPORT_KEY(Service::IR::IR_U)
 +SERVICE_CONSTRUCT(Service::IR::IR_U)
 diff --git a/src/core/hle/service/ir/ir_user.cpp b/src/core/hle/service/ir/ir_user.cpp
-index b8b76fc..c1a7782 100644
+index b8b76fc..0aaea0b 100644
 --- a/src/core/hle/service/ir/ir_user.cpp
 +++ b/src/core/hle/service/ir/ir_user.cpp
 @@ -2,7 +2,11 @@
@@ -1750,7 +1843,7 @@ index b8b76fc..c1a7782 100644
      /**
       * Release packets from the tail of the buffer
       * @params count Numbers of packets to release.
-@@ -227,54 +276,251 @@ private:
+@@ -227,54 +276,280 @@ private:
      friend class boost::serialization::access;
  };
  
@@ -1934,6 +2027,40 @@ index b8b76fc..c1a7782 100644
 -        receive_event->Signal();
 -    } else {
 -        LOG_ERROR(Service_IR, "receive buffer is full!");
++/// Moves pending packets into the guest receive buffer as space frees up.
++/// Requires state->mutex held.
++void DrainPendingLocked(IR_USER::BridgeState& state) {
++    if (!state.receive_buffer) {
++        return;
++    }
++    bool moved = false;
++    while (!state.pending_packets.Empty()) {
++        if (state.pending_packets.Front().size() > state.receive_buffer->DataCapacity()) {
++            // This packet can never fit, even in an empty buffer. Keeping
++            // it would head-of-line block every later packet forever, so
++            // drop it loudly instead of stalling the whole transfer.
++            LOG_ERROR(Service_IR,
++                      "ir:USER dropping {} byte pending packet that can never fit "
++                      "guest receive buffer data capacity {}",
++                      state.pending_packets.Front().size(),
++                      state.receive_buffer->DataCapacity());
++            state.pending_packets.PopFront();
++            state.latest_receive_error = 1;
++            state.WriteHeaderLocked();
++            continue;
++        }
++        if (!state.receive_buffer->Put(state.pending_packets.Front())) {
++            break; // buffer full for now; ReleaseReceivedData retries
++        }
++        state.pending_packets.PopFront();
++        moved = true;
++    }
++    if (moved && state.receive_event) {
++        state.receive_event->Signal();
+     }
+ }
+ 
+-void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
 +/// Wraps payload into an IRNOP packet and puts it into the receive buffer.
 +/// Requires state->mutex held.
 +void PutToReceiveLocked(IR_USER::BridgeState& state, std::span<const u8> payload) {
@@ -1943,19 +2070,32 @@ index b8b76fc..c1a7782 100644
 +        return;
 +    }
 +    // Try to flush older pending packets first to preserve order.
-+    while (!state.pending_packets.Empty() &&
-+           state.receive_buffer->Put(state.pending_packets.Front())) {
-+        state.pending_packets.PopFront();
-+        if (state.receive_event) {
-+            state.receive_event->Signal();
-+        }
++    DrainPendingLocked(state);
++    // The game chose the receive buffer size in Initialize. If it cannot
++    // hold a full 0x3FFF packet, split smaller so every packet can enter
++    // the buffer; at 0x3FFF the transfer would stall in pending forever
++    // (probe P07). Real-size Wonder Cards (264/784B) are unaffected
++    // unless the buffer is smaller than one card packet.
++    const std::size_t chunk_limit = IrBridgeProtocol::IrNopChunkPayloadForCapacity(
++        state.receive_buffer->DataCapacity());
++    if (chunk_limit == 0) {
++        state.latest_receive_error = 1;
++        state.WriteHeaderLocked();
++        LOG_ERROR(Service_IR,
++                  "ir:USER guest receive buffer data capacity {} too small for any "
++                  "IRNOP packet, dropping {} bytes",
++                  state.receive_buffer->DataCapacity(), payload.size());
++        return;
 +    }
 +    // IRNOP payload length is 14-bit; split larger sends (e.g. a whole
 +    // Wonder Card in one SendIrNopLarge) instead of dropping them.
-+    const auto chunks = IrBridgeProtocol::SplitIrNopPayload(payload);
++    const auto chunks = IrBridgeProtocol::SplitIrNopPayload(payload, chunk_limit);
 +    if (chunks.size() > 1) {
-+        LOG_INFO(Service_IR, "ir:USER splitting {} byte payload into {} IRNOP packets",
-+                 payload.size(), chunks.size());
++        LOG_INFO(Service_IR,
++                 "ir:USER splitting {} byte payload into {} IRNOP packets "
++                 "(chunk limit {}, guest buffer data capacity {})",
++                 payload.size(), chunks.size(), chunk_limit,
++                 state.receive_buffer->DataCapacity());
 +    }
 +    for (const auto chunk : chunks) {
 +        const std::size_t size = chunk.size();
@@ -1992,24 +2132,6 @@ index b8b76fc..c1a7782 100644
 +                     packet.size(), state.pending_packets.PacketCount(),
 +                     state.pending_packets.Bytes());
 +        }
-     }
- }
- 
--void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
-+/// Moves pending packets into the guest receive buffer as space frees up.
-+/// Requires state->mutex held.
-+void DrainPendingLocked(IR_USER::BridgeState& state) {
-+    if (!state.receive_buffer) {
-+        return;
-+    }
-+    bool moved = false;
-+    while (!state.pending_packets.Empty() &&
-+           state.receive_buffer->Put(state.pending_packets.Front())) {
-+        state.pending_packets.PopFront();
-+        moved = true;
-+    }
-+    if (moved && state.receive_event) {
-+        state.receive_event->Signal();
 +    }
 +}
 +
@@ -2043,7 +2165,7 @@ index b8b76fc..c1a7782 100644
      IPC::RequestParser rp(ctx);
      const u32 shared_buff_size = rp.Pop<u32>();
      const u32 recv_buff_size = rp.Pop<u32>();
-@@ -282,32 +528,126 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
+@@ -282,32 +557,126 @@ void IR_USER::InitializeIrNopShared(Kernel::HLERequestContext& ctx) {
      const u32 send_buff_size = rp.Pop<u32>();
      const u32 send_buff_packet_count = rp.Pop<u32>();
      const u8 baud_rate = rp.Pop<u8>();
@@ -2183,7 +2305,7 @@ index b8b76fc..c1a7782 100644
      u8* shared_memory_ptr = shared_memory->GetPointer();
      if (device_id == 1) {
          // These values are observed on a New 3DS. The meaning of them is unclear.
-@@ -320,7 +660,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -320,7 +689,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
          extra_hid->OnConnect();
          conn_status_event->Signal();
      } else {
@@ -2192,7 +2314,7 @@ index b8b76fc..c1a7782 100644
          shared_memory_ptr[offsetof(SharedMemoryHeader, connection_status)] = 1;
          shared_memory_ptr[offsetof(SharedMemoryHeader, trying_to_connect_status)] = 2;
      }
-@@ -328,7 +668,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
+@@ -328,7 +697,7 @@ void IR_USER::RequireConnection(Kernel::HLERequestContext& ctx) {
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
      rb.Push(ResultSuccess);
  
@@ -2201,7 +2323,7 @@ index b8b76fc..c1a7782 100644
  }
  
  void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
-@@ -337,7 +677,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
+@@ -337,7 +706,7 @@ void IR_USER::GetReceiveEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(receive_event);
  
@@ -2210,7 +2332,7 @@ index b8b76fc..c1a7782 100644
  }
  
  void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
-@@ -346,24 +686,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
+@@ -346,24 +715,40 @@ void IR_USER::GetSendEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(send_event);
  
@@ -2256,7 +2378,7 @@ index b8b76fc..c1a7782 100644
  }
  
  void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
-@@ -372,42 +728,185 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
+@@ -372,42 +757,185 @@ void IR_USER::GetConnectionStatusEvent(Kernel::HLERequestContext& ctx) {
      rb.Push(ResultSuccess);
      rb.PushCopyObjects(conn_status_event);
  
@@ -2342,11 +2464,10 @@ index b8b76fc..c1a7782 100644
      } else {
 -        LOG_ERROR(Service_IR, "not connected");
 +        LOG_ERROR(Service_IR, "ir:USER SendIrNop not connected");
-         rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
-                        ErrorSummary::InvalidState, ErrorLevel::Status));
-     }
- 
--    LOG_TRACE(Service_IR, "called, data={}", fmt::format("{:02x}", fmt::join(buffer, " ")));
++        rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
++                       ErrorSummary::InvalidState, ErrorLevel::Status));
++    }
++
 +    LOG_TRACE(Service_IR, "ir:USER SendIrNop data={}",
 +              fmt::format("{:02x}", fmt::join(buffer, " ")));
 +}
@@ -2392,9 +2513,9 @@ index b8b76fc..c1a7782 100644
 +        rb.Push(ResultSuccess);
 +    } else {
 +        LOG_ERROR(Service_IR, "ir:USER SendIrNopLarge not connected");
-+        rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
-+                       ErrorSummary::InvalidState, ErrorLevel::Status));
-+    }
+         rb.Push(Result(static_cast<ErrorDescription>(13), ErrorModule::IR,
+                        ErrorSummary::InvalidState, ErrorLevel::Status));
+     }
 +    LOG_INFO(Service_IR, "ir:USER SendIrNopLarge size={}", size);
 +}
 +
@@ -2418,7 +2539,8 @@ index b8b76fc..c1a7782 100644
 +    return payload;
 +}
 +} // namespace
-+
+ 
+-    LOG_TRACE(Service_IR, "called, data={}", fmt::format("{:02x}", fmt::join(buffer, " ")));
 +void IR_USER::ReceiveIrnop(Kernel::HLERequestContext& ctx) {
 +    // NOTE: exact IPC layout is not documented on 3dbrew (header 0x000F0040,
 +    // one normal parameter). Best-effort: input is the buffer size, response
@@ -2451,7 +2573,7 @@ index b8b76fc..c1a7782 100644
  }
  
  void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
-@@ -416,46 +915,247 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
+@@ -416,46 +944,247 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
  
      IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
  
@@ -2538,8 +2660,9 @@ index b8b76fc..c1a7782 100644
 +    rb.Push(ResultSuccess);
 +    LOG_INFO(Service_IR, "ir:USER AutoConnection called (bridge {})",
 +             IRBridge::Instance().Enabled() ? "enabled" : "disabled");
-+}
-+
+ }
+ 
+-IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
 +void IR_USER::AnyConnection(Kernel::HLERequestContext& ctx) {
 +    if (IRBridge::Instance().Enabled()) {
 +        std::lock_guard lock(bridge_state->mutex);
@@ -2667,9 +2790,8 @@ index b8b76fc..c1a7782 100644
 +    rb.Push(ResultSuccess);
 +    LOG_INFO(Service_IR, "ir:USER SetOwnMachineId machine_id={} network_id={}", machine_id,
 +             machine_id);
- }
- 
--IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
++}
++
 +IR_USER::IR_USER(Core::System& system)
 +    : ServiceFramework("ir:USER", 1), bridge_state(std::make_shared<BridgeState>()) {
      const FunctionInfo functions[] = {
@@ -2720,7 +2842,7 @@ index b8b76fc..c1a7782 100644
          // clang-format on
      };
      RegisterHandlers(functions);
-@@ -469,10 +1169,132 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
+@@ -469,10 +1198,132 @@ IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
  
      extra_hid = std::make_unique<ExtraHID>([this](std::span<const u8> data) { PutToReceive(data); },
                                             system.CoreTiming(), system.Movie());
