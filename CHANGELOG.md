@@ -1,71 +1,72 @@
-# 修订记录
+# Changelog
 
-## v9 — 2026-12-31
+## v9 — 2026-12-31 (final)
 
-- 合并帧解析改为批量整理缓冲区，避免每个帧都移动剩余数据。
-- 桥接启动改为一次性初始化，先注册回调再启动网络线程。启用状态通过原子变量读取。
-- 增加独立 C++20 协议测试和 GitHub Actions 工作流，覆盖分片、合并帧、长度边界、队列和连接代次。
-- 固定补丁的 LF 换行，避免 Windows 检出后无法直接应用补丁。
-- 本地及 [Actions 协议测试](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457734)通过。[Windows MXE 构建](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457690)成功并上传产物，游戏内完整派送仍待验收。
+- Coalesced-frame parsing now compacts the buffer in batches instead of moving the remaining data for every frame.
+- Bridge startup uses one-time initialization: callbacks are registered before the network thread starts, and the enabled state is read through an atomic.
+- Added standalone C++20 protocol tests and a GitHub Actions workflow covering fragmentation, coalesced frames, length boundaries, queues, and connection generations.
+- Pinned the patch to LF line endings so it applies directly after a Windows checkout.
+- Local and [Actions protocol tests](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457734) pass. The [Windows MXE build](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457690) succeeded and uploaded its artifact.
+- Documentation translated to English and the project sealed at v9. On 2026-12-31 a local-wireless Gen 7 event was distributed and received successfully in game; the infrared in-game chain remains unverified with an infrared event.
 
-探针编号 P01–P08 来自配信模拟（模拟派送机 Host 与模拟 XY Client 经真实桥接协议通信）。已修：P01、P02、P03、P06、P07、P08。待修：P04、P05（语义待实机日志确认后再改）。
+Probe IDs P01–P08 come from the distribution simulation (a simulated distributor Host and simulated game Client communicating over the real bridge protocol). Fixed: P01, P02, P03, P06, P07, P08. Pending: P04, P05 (semantics to be confirmed from real logs before changing).
 
 ## v8 — 2026-12-31
 
-主题 ir:u 命令语义对照（libctru 定义 + 代码内已引 3dbrew 注释；3dbrew IR 页当天搜索未命中正文）。修 P08，模拟新增 S23（Finalize/重 Initialize + 重复 Require 生命周期），现 31 场景 29 通过 / 0 普通失败 / 2 探针待修（P04/P05）；ASan/UBSan 干净，协议测试全过。GitHub 提交 `e52ff49`，Actions 构建 #9 成功。
+Theme: `ir:u` command semantics cross-checked against libctru definitions and the 3dbrew notes already cited in code (the 3dbrew IR page body was not found by search that day). Fixed P08; simulation gained S23 (Finalize/re-Initialize plus repeated Require lifecycle), now 31 scenarios, 29 passing / 0 ordinary failures / 2 probes pending (P04/P05); ASan/UBSan clean, protocol tests pass. GitHub commit `e52ff49`, Actions build #9 succeeded.
 
-- **P08 ir:u 部分接收跨断链静默续传**：桥接链路断开时只清了排队字节，进行中的 ir:u 接收还留着，重连后下一张卡会拼到断链前的半截数据后面且游戏无从得知。现断链时取消进行中的接收、通知游戏（recv-finished 事件），已收字节数保留供 WaitRecvTransfer 读取，游戏可重开接收；正常配信链路不断开时行为不变。
-- P04/P05 评估后不修：P04 若改成必须本机先 Require 才报已连接，可能打断只有派送端 Require 的握手；P05 若对端断开就清客体缓冲，可能删掉游戏还没读完的礼物包。两者都要实机日志确认语义后再动。
+- **P08: partial `ir:u` receive silently resumed across a link drop.** When the bridge link dropped, only queued bytes were cleared; an in-progress `ir:u` receive survived, so after reconnecting the next card was spliced onto the pre-drop partial data with no way for the game to tell. Now a link drop cancels the in-progress receive and notifies the game (recv-finished event); the received byte count is retained for WaitRecvTransfer, and the game can start a new receive. Behavior is unchanged while the link stays up during normal distribution.
+- P04/P05 deliberately not fixed: for P04, requiring a local Require before reporting connected could break a handshake where only the distributor side calls Require; for P05, clearing the guest buffer on peer disconnect could delete a gift packet the game has not read yet. Both need real-log confirmation of the semantics first.
 
 ## v7 — 2026-12-30
 
-修三个探针问题，模拟新增 4 个场景（S19–S22），现 30 场景 27 通过 / 0 普通失败 / 3 探针待修；ASan/UBSan 干净，协议测试全过并新增大发送分片用例。GitHub 提交 `cf27fbd`，Actions 构建 #8 成功，下载的 exe 已验证含 v7 修复字符串与设置开关。
+Fixed three probe issues; simulation gained 4 scenarios (S19–S22), now 30 scenarios, 27 passing / 0 ordinary failures / 3 probes pending; ASan/UBSan clean, protocol tests pass with new large-send fragmentation cases. GitHub commit `cf27fbd`, Actions build #8 succeeded; the downloaded exe was verified to contain the v7 fix strings and settings UI.
 
-- **P07 小接收缓冲卡死**：游戏 Initialize 的接收缓冲比一个红外包（0x3FFF）还小时，整张卡永远卡在等待队列。现按客体缓冲实际容量把包切小再送（容量−5，上限 0x3FFF）；真实尺寸 264B/784B 卡行为不变。顺带修超大队头包永远装不下、堵死整个队列的问题（报错丢弃）。
-- **P01 单次发送超过 1MiB 断链假成功**：接收端判定协议错误断链、数据全丢，发送端却报告成功。现发送端先把大包切成 262128B 桥接帧（16×0x3FFF 整包对齐）再发，不再断链。
-- **P02 ir:u 单帧超过 256KiB 静默丢弃**：现接收端分片入队、边收边排空，256KiB 上限只约束无人消费时的缓冲，正在接收时可消费任意大的发送。
+- **P07: small receive buffer deadlock.** When the game's Initialize receive buffer was smaller than one infrared packet (0x3FFF), the whole card stayed stuck in the pending queue. Packets are now split to the guest buffer's actual capacity (capacity − 5, capped at 0x3FFF); real 264B/784B cards are unaffected. Also fixed an oversized head-of-queue packet that could never fit blocking the whole queue (now dropped with an error).
+- **P01: single send over 1MiB dropped the link while reporting success.** The receiver treated it as a protocol error and dropped the link and all data, while the sender reported success. The sender now splits large payloads into 262128B bridge frames (16×0x3FFF, packet-aligned) before sending.
+- **P02: `ir:u` single frame over 256KiB silently discarded.** The receiver now enqueues in slices and drains as it goes; the 256KiB cap only bounds buffering when nothing is consuming, and an active receive can consume arbitrarily large sends.
 
-注意：旧版本对端发超过 1MiB 的单帧仍会触发协议错误断链（分片需两边同为 v7），不要混版本。真实卡远小于阈值，实际影响低。
+Note: an old-version peer sending a single frame over 1MiB still triggers a protocol-error link drop (fragmentation requires v7 on both sides); do not mix versions. Real cards are far below the threshold, so practical impact is low.
 
 ## v6 — 2026-12-29
 
-修两个更可能影响真实握手的探针问题，模拟新增 4 个场景（S15–S18），现 26 场景 20 通过 / 0 普通失败 / 6 探针待修；ASan/UBSan 干净，协议测试全过。GitHub 提交 `91ca6c4`，Actions 构建 #7 成功，exe 已验证含 v6 修复字符串与设置开关。
+Fixed two probe issues more likely to affect the real handshake; simulation gained 4 scenarios (S15–S18), now 26 scenarios, 20 passing / 0 ordinary failures / 6 probes pending; ASan/UBSan clean, protocol tests pass. GitHub commit `91ca6c4`, Actions build #7 succeeded; exe verified to contain the v6 fix strings and settings UI.
 
-- **P03 machine_id 改后 network_id 不更新**：游戏改了 machine_id 后，收到的包地址还是旧 id，游戏按新 id 过滤会丢包。现立刻同步。
-- **P06 双同角色协商后 network_id 相同**：双 Client/双 Host 误配协商翻转角色后两边 id 相同。现区分游戏显式设的 id（`machine_id_explicit`，不被覆盖）和角色默认 id（按有效角色重派，Host=1 / Client=2）；读档/结束时清 id，不串到下一会话。
+- **P03: network_id not updated after machine_id changed.** After the game changed its machine_id, received packets still carried the old id, and a game filtering by the new id would drop them. Now synced immediately.
+- **P06: identical network_id after same-role negotiation.** When two Clients or two Hosts were misconfigured and negotiation flipped a role, both sides ended up with the same id. Game-explicit ids (`machine_id_explicit`, never overwritten) are now distinguished from role-default ids (re-derived from the effective role, Host=1 / Client=2); ids are cleared on savestate load and Finalize so they do not leak into the next session.
 
 ## v5 — 2026-12-28
 
-每日复盘恢复后第 1 次，深挖断开/重连竞态。协议测试含新增重连竞态模拟，全部通过；补丁对基线 `47578f8` 干净 apply；GitHub 提交 `5024457`，Actions 构建 #6 成功，exe 已验证含 v5 字符串。
+First daily review after resuming, deep-diving disconnect/reconnect races. Protocol tests including a new reconnect-race simulation all pass; the patch applies cleanly to baseline `47578f8`; GitHub commit `5024457`, Actions build #6 succeeded, exe verified to contain the v5 strings.
 
-- 旧连接的回调没有身份标识：对端大包写入途中关闭又立刻重连时，旧回调可能误关新连接、弹掉新连接的写队列、串数据。现每条连接加代次令牌（LinkGeneration），过期回调自弃，写队列用 shared_ptr 防悬空，连接防重入。
-- Client 地址填错会静默永不连接：现自动回落 `127.0.0.1` 并在日志报错。
-- 双开说明修正：接收方式按活动类型选，红外桥接与本地无线房间两个通道都开。
+- Old-connection callbacks had no identity: if the peer closed mid-write of a large packet and reconnected immediately, stale callbacks could close the new connection, evict its write queue, or cross data. Each connection now carries a generation token (LinkGeneration); stale callbacks discard themselves, the write queue is held by shared_ptr against dangling references, and connecting is re-entrancy-guarded.
+- A mistyped Client address silently never connected: it now falls back to `127.0.0.1` and logs an error.
+- Dual-instance instructions corrected: pick the receiving channel by event type, and keep both the infrared bridge and the local-wireless room open.
 
-同日建成配信模拟（22 场景，14 通过 / 0 普通失败 / 8 探针失败 P01–P08），并校正优先级：真实 Gen6 Wonder Card 核心只有 264B、完整版 784B，P01/P02 大包问题真实配信大概率触发不了，排在 P03/P06/P07 之后。
+The distribution simulation was built the same day (22 scenarios, 14 passing / 0 ordinary failures / 8 probe failures P01–P08), and priorities were recalibrated: a real Gen 6 Wonder Card core is only 264B and the full version 784B, so the P01/P02 large-payload issues are unlikely to trigger in real distribution and rank below P03/P06/P07.
 
 ## v4 — 2026-12-25
 
-- 红外桥接开关放进产品设置：Emulation → Configure → Network 最下面的 Infrared Bridge，模式 Disabled / Host / Client，地址默认 `127.0.0.1`，端口默认 `24873`，持久化保存；改后各重启一次模拟器生效。`AZAHAR_IR_BRIDGE*` 环境变量仍可覆盖。
-- GitHub Actions 构建 #5 成功，exe 已验证含设置界面字符串。
-- 打包修正（exe 不变）：`一键双开准备.bat` 与双开说明与设置开关流程对齐，写清 `Azahar-A\azahar.exe`（Host）/ `Azahar-B\azahar.exe`（Client）路径，避免误开原始文件夹的 exe；bat 改为 CRLF。
+- The infrared bridge toggle moved into product settings: Emulation → Configure → Network → Infrared Bridge at the bottom, modes Disabled / Host / Client, default address `127.0.0.1`, default port `24873`, persisted; restart each emulator after changing. The `AZAHAR_IR_BRIDGE*` environment variables still override.
+- GitHub Actions build #5 succeeded; exe verified to contain the settings UI strings.
+- Packaging fixes (exe unchanged): the dual-instance setup script and instructions aligned with the settings-toggle flow, spelling out the `Azahar-A\azahar.exe` (Host) / `Azahar-B\azahar.exe` (Client) paths to avoid launching the original folder's exe; script converted to CRLF.
 
 ## v3.1 — 2026-12-25
 
-与 v3 同一二进制，仅打包修正：`一键双开准备.bat` 真正生成启动脚本，双开说明改为派送/接收流程（v3 说明写的是通用交换/对战，不要用 v3）。
+Same binary as v3, packaging fixes only: the dual-instance setup script actually generates the launch scripts, and the instructions describe the distribution/receiving flow (v3's instructions described generic trading/battling; do not use v3).
 
 ## v3 — 2026-12-24
 
-针对派送场景的审计修复；GitHub 构建 #3 成功。打包有缺陷（bat 不生成启动脚本、说明不对题），已被 v3.1 及后续版本取代，不要使用。
+Audit fixes for the distribution scenario; GitHub build #3 succeeded. Packaging was defective (setup script did not generate launch scripts, instructions off-topic) and has been superseded by v3.1 and later; do not use.
 
 ## v2 — 2026-12-23
 
-- 修审计发现的 clang++ 编译失败；Actions 构建成功，双实例 Windows 包交付。
-- 桥接实现 `ir:u` 命令与 `ir:USER` 对端转发，TCP 端口 24873，协议单元测试通过。
+- Fixed an audit-found clang++ compile failure; Actions build succeeded and the dual-instance Windows package was delivered.
+- The bridge implements `ir:u` commands and `ir:USER` peer forwarding over TCP port 24873; protocol unit tests pass.
 
-## 待修探针
+## Pending probes
 
-- **P04**：RequireConnection 之前收到数据就报已连接。
-- **P05**：对端断开后客体缓冲里旧包残留。
+- **P04**: data received before RequireConnection already reports connected.
+- **P05**: stale packets remain in the guest buffer after the peer disconnects.
 
-这两个的正确语义要结合实机日志确认后再改。游戏内派送到神秘礼物接收的全链路仍未实测，没有实机日志不能保证完美，模拟只证明协议层覆盖。
+The correct semantics for both need confirmation from real logs before changing. The infrared in-game distribution chain has not been verified with an infrared event; without real logs perfection cannot be guaranteed, and the simulation only proves protocol-layer coverage.
