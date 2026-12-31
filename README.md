@@ -6,7 +6,9 @@
 
 ## 当前版本
 
-**v8**（2026-12-31）。验收请用 v8，v7 及更旧不要再用；A/B 两边都换 v8，不要混版本。存档不受影响，升级时把旧的 `Azahar-A\user`、`Azahar-B\user` 整个拷过来即可。
+**v9**（2026-12-31）。A/B 两边请使用同一版本。升级前备份存档，升级时可将旧的 `Azahar-A\user`、`Azahar-B\user` 整个拷过来。
+
+v9 优化合并帧解析和桥接启动时序，补充独立协议测试与 CI，并固定补丁换行。详细记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 用法
 
@@ -26,7 +28,9 @@
 
 ## 验证状态
 
-- 协议单元测试全部通过；配信模拟 31 个场景中 29 个通过、0 个普通失败、2 个探针待修（P04/P05，语义待实机日志确认）；ASan/UBSan 检查干净。模拟覆盖真实尺寸 Wonder Card（264B 核心 / 784B 完整版）、双同角色协商、显式 machine_id 全生命周期、超过 1MiB 大发送、小接收缓冲等场景。
+- v9 增加了协议头文件的独立测试，覆盖分片、合并帧、长度边界、队列和连接代次。安装 Python 3.10+ 与支持 C++20 的编译器后，运行 `python tests/run_protocol_tests.py --compiler g++`。Clang 可用 `--compiler clang++`。GitHub Actions 的 **Test IR bridge protocol** 工作流也会运行这些测试。
+- Windows 检出时通过 `.gitattributes` 保持补丁为 LF，便于 `git apply`。桥接启动使用一次性初始化，并在启动网络线程前注册首个回调。合并帧解析每次读取最多整理一次缓冲区。
+- 原仓库记录的配信模拟结果为 31 个场景中 29 个通过、0 个普通失败、2 个探针待确认（P04/P05），并记录了 ASan/UBSan 检查通过。该模拟程序未随仓库提交，无法通过上述独立测试复现其结果。
 - **游戏内派送到神秘礼物接收的全链路尚未实测**，不能保证完美。派送软件与 XY 实际走 `ir:u` 还是 `ir:USER`、Initialize 缓冲大小、是否调用 SetOwnMachineId，只能靠实机日志确认。
 
 每版修了什么见 [CHANGELOG.md](CHANGELOG.md)。

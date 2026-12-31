@@ -1,0 +1,18 @@
+name: Test IR bridge protocol
+
+on:
+  push:
+    paths:
+      - azahar-ir-bridge.patch
+      - tests/**
+      - .github/workflows/test-protocol.yml
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compile and run protocol tests
+        run: python3 tests/run_protocol_tests.py --compiler g++

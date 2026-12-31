@@ -212,10 +212,10 @@ index 1992720..930d183 100644
      ir_user->InstallAsService(service_manager);
 diff --git a/src/core/hle/service/ir/ir_bridge.cpp b/src/core/hle/service/ir/ir_bridge.cpp
 new file mode 100644
-index 0000000..0b5ed36
+index 0000000..a2a4ff6
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge.cpp
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,564 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -258,7 +258,7 @@ index 0000000..0b5ed36
 +
 +    boost::asio::io_context io;
 +    std::thread io_thread;
-+    bool started = false;
++    std::once_flag start_once;
 +
 +    // Everything below except callbacks/link_up is only touched on io_thread.
 +    std::unique_ptr<tcp::acceptor> acceptor;
@@ -352,24 +352,25 @@ index 0000000..0b5ed36
 +    }
 +
 +    bool Enabled() const {
-+        return role != Role::Disabled;
++        return effective_role.load() != Role::Disabled;
 +    }
 +
 +    void EnsureStarted() {
-+        if (!Enabled() || started) {
++        if (!Enabled()) {
 +            return;
 +        }
-+        started = true;
-+        LOG_INFO(Service_IR, "IR bridge: starting as {} on {}:{}",
-+                 role == Role::Host ? "host" : "client", addr, port);
-+        boost::asio::post(io, [this] {
-+            if (role == Role::Host) {
-+                StartAccept();
-+            } else {
-+                StartConnect();
-+            }
++        std::call_once(start_once, [this] {
++            LOG_INFO(Service_IR, "IR bridge: starting as {} on {}:{}",
++                     effective_role == Role::Host ? "host" : "client", addr, port);
++            boost::asio::post(io, [this] {
++                if (role == Role::Host) {
++                    StartAccept();
++                } else {
++                    StartConnect();
++                }
++            });
++            io_thread = std::thread([this] { io.run(); });
 +        });
-+        io_thread = std::thread([this] { io.run(); });
 +    }
 +
 +    void StartAccept() {
@@ -746,10 +747,14 @@ index 0000000..0b5ed36
 +}
 +
 +int IRBridge::Register(Callbacks callbacks) {
++    int token;
++    {
++        std::lock_guard lock(impl->callbacks_mutex);
++        token = impl->next_token++;
++        impl->callbacks.emplace(token, std::move(callbacks));
++    }
++    // Install the callbacks before the network thread can announce a link.
 +    impl->EnsureStarted();
-+    std::lock_guard lock(impl->callbacks_mutex);
-+    const int token = impl->next_token++;
-+    impl->callbacks.emplace(token, std::move(callbacks));
 +    return token;
 +}
 +
@@ -861,10 +866,10 @@ index 0000000..0674dea
 +} // namespace Service::IR
 diff --git a/src/core/hle/service/ir/ir_bridge_protocol.h b/src/core/hle/service/ir/ir_bridge_protocol.h
 new file mode 100644
-index 0000000..4d7d01f
+index 0000000..089f3c3
 --- /dev/null
 +++ b/src/core/hle/service/ir/ir_bridge_protocol.h
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,288 @@
 +// Copyright 2026 Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -888,6 +893,7 @@ index 0000000..4d7d01f
 +#include <deque>
 +#include <cstdint>
 +#include <span>
++#include <utility>
 +#include <vector>
 +
 +namespace IrBridgeProtocol {
@@ -942,23 +948,28 @@ index 0000000..4d7d01f
 +            return false;
 +        }
 +        buffer.insert(buffer.end(), data.begin(), data.end());
-+        while (buffer.size() >= 4) {
-+            const std::uint32_t total = (static_cast<std::uint32_t>(buffer[0]) << 24) |
-+                                        (static_cast<std::uint32_t>(buffer[1]) << 16) |
-+                                        (static_cast<std::uint32_t>(buffer[2]) << 8) |
-+                                        static_cast<std::uint32_t>(buffer[3]);
++        std::size_t consumed = 0;
++        while (buffer.size() - consumed >= 4) {
++            const std::uint32_t total = (static_cast<std::uint32_t>(buffer[consumed]) << 24) |
++                                        (static_cast<std::uint32_t>(buffer[consumed + 1]) << 16) |
++                                        (static_cast<std::uint32_t>(buffer[consumed + 2]) << 8) |
++                                        static_cast<std::uint32_t>(buffer[consumed + 3]);
 +            if (total < 1 || total > MaxFrameLength) {
 +                error = true;
 +                return false;
 +            }
-+            if (buffer.size() < 4 + total) {
++            if (buffer.size() - consumed < 4 + total) {
 +                break; // incomplete frame, wait for more data
 +            }
 +            Frame frame;
-+            frame.channel = static_cast<Channel>(buffer[4]);
-+            frame.payload.assign(buffer.begin() + 5, buffer.begin() + 4 + total);
++            frame.channel = static_cast<Channel>(buffer[consumed + 4]);
++            frame.payload.assign(buffer.begin() + consumed + 5, buffer.begin() + consumed + 4 + total);
 +            out_frames.push_back(std::move(frame));
-+            buffer.erase(buffer.begin(), buffer.begin() + 4 + total);
++            consumed += 4 + total;
++        }
++        // Compact once per feed, even when a TCP read contains many frames.
++        if (consumed != 0) {
++            buffer.erase(buffer.begin(), buffer.begin() + consumed);
 +        }
 +        return true;
 +    }
