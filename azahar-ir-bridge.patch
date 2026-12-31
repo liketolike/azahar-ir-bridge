@@ -1148,10 +1148,10 @@ index 0000000..4d7d01f
 +
 +} // namespace IrBridgeProtocol
 diff --git a/src/core/hle/service/ir/ir_u.cpp b/src/core/hle/service/ir/ir_u.cpp
-index ff71f86..8bc0fb6 100644
+index ff71f86..38201d1 100644
 --- a/src/core/hle/service/ir/ir_u.cpp
 +++ b/src/core/hle/service/ir/ir_u.cpp
-@@ -1,38 +1,523 @@
+@@ -1,38 +1,540 @@
 -// Copyright 2014 Citra Emulator Project
 +// Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
  // Licensed under GPLv2 or any later version
@@ -1675,11 +1675,28 @@ index ff71f86..8bc0fb6 100644
 +            if (auto locked = weak_state.lock()) {
 +                std::lock_guard lock(locked->mutex);
 +                // Drop stale buffered bytes so they cannot leak into the
-+                // next session/gift after reconnect.
++                // next session/gift after reconnect. An in-progress receive
++                // is cancelled the same way (probe P08): bytes sent while
++                // the link was down are lost either way, so letting the
++                // partial transfer resume after reconnect would silently
++                // splice the next gift onto a stale prefix. Cancelling and
++                // signalling the recv-finished event lets the game collect
++                // the partial count via WaitRecvTransfer and restart the
++                // transfer; recv_count is kept for exactly that report.
++                const bool was_receiving = locked->recv_active;
++                locked->recv_active = false;
++                if (locked->transfer_state == TransferReceiving) {
++                    locked->transfer_state = TransferReady;
++                }
 +                locked->rx_queue.clear();
 +                locked->rx_queue_bytes = 0;
 +                locked->peer_led_state = 0;
-+                LOG_INFO(Service_IR, "ir:u bridge link down, cleared buffered rx data");
++                if (was_receiving && locked->recv_finished_event) {
++                    locked->recv_finished_event->Signal();
++                }
++                LOG_INFO(Service_IR,
++                         "ir:u bridge link down, cleared buffered rx data{}",
++                         was_receiving ? ", cancelled partial receive transfer" : "");
 +            }
 +        };
 +        bridge_token = IRBridge::Instance().Register(std::move(callbacks));
