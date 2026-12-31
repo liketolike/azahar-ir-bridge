@@ -6,7 +6,7 @@
 - 桥接启动改为一次性初始化，先注册回调再启动网络线程。启用状态通过原子变量读取。
 - 增加独立 C++20 协议测试和 GitHub Actions 工作流，覆盖分片、合并帧、长度边界、队列和连接代次。
 - 固定补丁的 LF 换行，避免 Windows 检出后无法直接应用补丁。
-- 本地协议测试通过，补丁已在固定版本的相关源码上验证可应用。完整 Windows 构建和游戏内派送需分别验收。
+- 本地及 [Actions 协议测试](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457734)通过。[Windows MXE 构建](https://github.com/liketolike/azahar-ir-bridge/actions/runs/52989457690)成功并上传产物，游戏内完整派送仍待验收。
 
 探针编号 P01–P08 来自配信模拟（模拟派送机 Host 与模拟 XY Client 经真实桥接协议通信）。已修：P01、P02、P03、P06、P07、P08。待修：P04、P05（语义待实机日志确认后再改）。
 
